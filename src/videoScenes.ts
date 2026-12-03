@@ -1,20 +1,51 @@
 // Scene renderers for the multi-scene story video. Deliberately SELF-CONTAINED so the card /
 // PNG rendering in cardEngine.ts stays untouched — the only thing reused from there is the
 // public drawCard() (for the hero scene) and formatSizes. Beat/close slides are drawn here.
+//
+// One logo per video: the hero card is drawn WITHOUT its own marks (brandMarks: false) and a single
+// GN mark sits fixed at the top centre for the whole clip (drawBrandBug, painted by videoExport.ts),
+// clear of the notch and of the side crop tall phones apply to 9:16 video (~6% off each side).
+//
+// Story beats are built to be read: the beat's photo or news clip sharp in a rounded frame (a
+// landscape news photo stretched to fill 9:16 turns into blur), a section chip + progress dashes,
+// and the caption left-aligned with names and numbers in the accent colour. The text is its own
+// layer so each line slides in after the scene appears.
 import type { CardOptions } from './cardEngine';
 import { drawCard, formatSizes, STORY_SAFE_TOP } from './cardEngine';
+import { keyWordFlags } from './captionHighlight';
 
 const FONT_STACK = "'Poppins', 'IBM Plex Sans', sans-serif";
 const BG = '#060606';
+/** How long a piece of a beat's text takes to slide in, and the gap between pieces. */
+export const ENTRANCE_MS = 520;
+const STAGGER_MS = 120;
 
 type Ctx = CanvasRenderingContext2D & { letterSpacing?: string };
 
 export type SceneKind = 'hero' | 'beat-photo' | 'beat-brand' | 'beat-clip' | 'cta';
-/** Real news footage for a beat (see newsClips.ts): played under the beat's text overlay. */
+/** Real news footage for a beat (see newsClips.ts): played inside the beat's media frame. */
 export type BeatClip = { video: HTMLVideoElement; label: string; start: number };
 export type BeatMedia = HTMLImageElement | BeatClip | null;
-/** For 'beat-clip' scenes `bitmap` is a transparent overlay drawn over the moving `clip.video`. */
-export type VideoScene = { bitmap: HTMLCanvasElement; durationMs: number; kind: SceneKind; clip?: BeatClip };
+export type Rect = { x: number; y: number; w: number; h: number };
+/** A region of a scene's text layer that animates in on its own (staggered entrance). */
+export type ScenePiece = Rect & { delayMs: number };
+/** The beat's photo / clip window: drawn every frame with a slow push-in. */
+export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null };
+
+/**
+ * hero / cta: `bitmap` is the whole slide (zoomed as one).
+ * beats: `bitmap` is the static backdrop (for clips: a tint over the blurred live footage), `frame`
+ * is the media window, `overlay` is the text layer whose `pieces` slide in one after another.
+ */
+export type VideoScene = {
+  bitmap: HTMLCanvasElement;
+  durationMs: number;
+  kind: SceneKind;
+  clip?: BeatClip;
+  frame?: MediaFrame;
+  overlay?: HTMLCanvasElement;
+  pieces?: ScenePiece[];
+};
 
 export function isBeatClip(media: BeatMedia | undefined): media is BeatClip {
   return !!media && typeof media === 'object' && 'video' in media;
@@ -37,70 +68,45 @@ function roundRect(ctx: Ctx, x: number, y: number, w: number, h: number, r: numb
   ctx.closePath();
 }
 
-function drawPhotoCover(ctx: Ctx, photo: HTMLImageElement, width: number, height: number) {
-  const scale = Math.max(width / photo.width, height / photo.height);
-  const drawnWidth = photo.width * scale;
-  const drawnHeight = photo.height * scale;
-  ctx.drawImage(photo, (width - drawnWidth) / 2, (height - drawnHeight) * 0.3, drawnWidth, drawnHeight);
+function easeOutCubic(t: number) {
+  return 1 - Math.pow(1 - t, 3);
 }
 
-function drawPlaceholder(ctx: Ctx, width: number, height: number) {
-  const glow = ctx.createRadialGradient(width * 0.5, height * 0.35, 0, width * 0.5, height * 0.35, width * 0.7);
-  glow.addColorStop(0, 'rgba(243, 196, 87, 0.18)');
-  glow.addColorStop(1, 'rgba(243, 196, 87, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, width, height);
+const clamp01 = (t: number) => Math.max(0, Math.min(1, t));
+const isTall = (width: number, height: number) => height / width > 1.5;
+
+function mediaSize(source: HTMLImageElement | HTMLVideoElement) {
+  if (source instanceof HTMLVideoElement) {
+    return { w: source.videoWidth, h: source.videoHeight };
+  }
+  return { w: source.naturalWidth || source.width, h: source.naturalHeight || source.height };
 }
 
-function drawBrandStrip(ctx: Ctx, width: number, y: number) {
-  const fontSize = Math.round(width * 0.028);
-  ctx.font = `700 ${fontSize}px ${FONT_STACK}`;
-  ctx.letterSpacing = `${Math.round(fontSize * 0.28)}px`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.66)';
-  const brand = 'GREATERNEWS';
-  ctx.fillText(brand, width / 2, y);
-  const brandWidth = ctx.measureText(brand).width;
-  ctx.letterSpacing = '0px';
+// ---- the one logo -----------------------------------------------------------------------------
 
-  const ruleLength = Math.round(width * 0.055);
-  const ruleY = y + fontSize * 0.55;
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(width / 2 - brandWidth / 2 - 28 - ruleLength, ruleY);
-  ctx.lineTo(width / 2 - brandWidth / 2 - 28, ruleY);
-  ctx.moveTo(width / 2 + brandWidth / 2 + 28, ruleY);
-  ctx.lineTo(width / 2 + brandWidth / 2 + 28 + ruleLength, ruleY);
-  ctx.stroke();
-}
-
-// Top of the badge row: below the notch / app top bar on tall (9:16) frames.
+// Top of the brand row: below the notch / app top bar on tall (9:16) frames.
 function badgeTop(width: number, height: number) {
-  return height / width > 1.5 ? Math.round(height * STORY_SAFE_TOP) : Math.round(width * 0.055);
+  return isTall(width, height) ? Math.round(height * STORY_SAFE_TOP) : Math.round(width * 0.055);
 }
 
-function drawGnBadge(ctx: Ctx, width: number, height: number, logo: HTMLImageElement | null) {
-  const size = Math.round(width * 0.085);
-  const margin = Math.round(width * 0.055);
-  const x = width - margin - size;
-  const y = badgeTop(width, height);
+/** Where the video's single logo sits: top centre, below the notch, inside the side-crop margin. */
+export function bugRect(width: number, height: number): Rect {
+  const size = Math.round(width * (isTall(width, height) ? 0.1 : 0.085));
+  return { x: Math.round((width - size) / 2), y: badgeTop(width, height), w: size, h: size };
+}
 
+function drawLogoMark(ctx: Ctx, x: number, y: number, size: number, logo: HTMLImageElement | null, fill: string, lineWidth: number) {
   roundRect(ctx, x, y, size, size, Math.round(size * 0.22));
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+  ctx.fillStyle = fill;
   ctx.fill();
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-  ctx.lineWidth = Math.max(3, Math.round(width * 0.004));
+  ctx.lineWidth = lineWidth;
   ctx.stroke();
-
   if (logo) {
     const pad = Math.round(size * 0.16);
     const inner = size - pad * 2;
     const scale = Math.min(inner / logo.width, inner / logo.height);
-    const drawnWidth = logo.width * scale;
-    const drawnHeight = logo.height * scale;
-    ctx.drawImage(logo, x + (size - drawnWidth) / 2, y + (size - drawnHeight) / 2, drawnWidth, drawnHeight);
+    ctx.drawImage(logo, x + (size - logo.width * scale) / 2, y + (size - logo.height * scale) / 2, logo.width * scale, logo.height * scale);
   } else {
     ctx.fillStyle = '#ffffff';
     ctx.font = `800 ${Math.round(size * 0.42)}px ${FONT_STACK}`;
@@ -110,66 +116,102 @@ function drawGnBadge(ctx: Ctx, width: number, height: number, logo: HTMLImageEle
   }
 }
 
-function wrapLines(ctx: Ctx, words: string[], maxWidth: number) {
-  const spaceWidth = ctx.measureText(' ').width;
-  const lines: string[] = [];
-  let line: string[] = [];
+/** The single GreaterNews mark, fixed for the whole video (the closing card fades it out). */
+export function drawBrandBug(ctx: CanvasRenderingContext2D, width: number, height: number, logo: HTMLImageElement | null, alpha = 1) {
+  if (alpha <= 0.01) return;
+  const r = bugRect(width, height);
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = Math.round(width * 0.02);
+  drawLogoMark(ctx as Ctx, r.x, r.y, r.w, logo, 'rgba(0, 0, 0, 0.42)', Math.max(3, Math.round(width * 0.004)));
+  ctx.restore();
+}
+
+// ---- blurred backdrop --------------------------------------------------------------------------
+
+let blurScratch: HTMLCanvasElement | null = null;
+
+/** Cover-fill with a heavily blurred copy of `source` (a photo, or the current frame of a clip). */
+export function drawBlurredCover(ctx: CanvasRenderingContext2D, source: HTMLImageElement | HTMLVideoElement, width: number, height: number) {
+  const { w: sw, h: sh } = mediaSize(source);
+  if (!sw || !sh) return;
+  const tw = Math.max(8, Math.round(width / 12));
+  const th = Math.max(8, Math.round(height / 12));
+  if (!blurScratch) blurScratch = document.createElement('canvas');
+  if (blurScratch.width !== tw || blurScratch.height !== th) {
+    blurScratch.width = tw;
+    blurScratch.height = th;
+  }
+  const tctx = blurScratch.getContext('2d');
+  if (!tctx) return;
+  const scale = Math.max(tw / sw, th / sh) * 1.1;
+  if ('filter' in tctx) tctx.filter = 'blur(2px)';
+  tctx.drawImage(source, (tw - sw * scale) / 2, (th - sh * scale) / 2, sw * scale, sh * scale);
+  if ('filter' in tctx) tctx.filter = 'none';
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(blurScratch, 0, 0, width, height);
+  ctx.restore();
+}
+
+// ---- caption text ------------------------------------------------------------------------------
+
+type Word = { text: string; key: boolean };
+
+function wrapWords(ctx: Ctx, words: Word[], maxWidth: number) {
+  const space = ctx.measureText(' ').width;
+  const lines: Word[][] = [];
+  let line: Word[] = [];
   let width = 0;
   for (const word of words) {
-    const wordWidth = ctx.measureText(word).width;
-    const extra = line.length > 0 ? spaceWidth : 0;
-    if (line.length > 0 && width + extra + wordWidth > maxWidth) {
-      lines.push(line.join(' '));
+    const w = ctx.measureText(word.text).width;
+    const extra = line.length > 0 ? space : 0;
+    if (line.length > 0 && width + extra + w > maxWidth) {
+      lines.push(line);
       line = [word];
-      width = wordWidth;
+      width = w;
     } else {
       line.push(word);
-      width += extra + wordWidth;
+      width += extra + w;
     }
   }
-  if (line.length > 0) {
-    lines.push(line.join(' '));
-  }
+  if (line.length > 0) lines.push(line);
   return lines;
 }
 
-// Shrink the font until the wrapped text fits maxLines and maxHeight.
-function fitText(
-  ctx: Ctx,
-  text: string,
-  opts: { maxWidth: number; maxHeight: number; baseFont: number; minFont: number; maxLines: number; weight: number; factor: number },
-) {
-  const words = text.split(/\s+/).filter(Boolean);
+type CaptionFit = { lines: Word[][]; fontSize: number; lineHeight: number; height: number };
+
+// Shrink the font until the wrapped caption fits maxLines and maxHeight.
+function fitCaption(ctx: Ctx, text: string, opts: { maxWidth: number; maxHeight: number; baseFont: number; minFont: number; maxLines: number }): CaptionFit {
+  const raw = text.split(/\s+/).filter(Boolean);
+  const flags = keyWordFlags(text);
+  const words = raw.map((t, i) => ({ text: t, key: flags[i] ?? false }));
+  const factor = 1.16;
   let fontSize = opts.baseFont;
-  let lines: string[] = [];
+  let lines: Word[][] = [];
   while (fontSize >= opts.minFont) {
-    ctx.font = `${opts.weight} ${fontSize}px ${FONT_STACK}`;
-    lines = wrapLines(ctx, words, opts.maxWidth);
-    if (lines.length <= opts.maxLines && lines.length * fontSize * opts.factor <= opts.maxHeight) {
-      break;
-    }
+    ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
+    lines = wrapWords(ctx, words, opts.maxWidth);
+    if (lines.length <= opts.maxLines && lines.length * fontSize * factor <= opts.maxHeight) break;
     fontSize -= 4;
   }
-  return { lines, fontSize, lineHeight: fontSize * opts.factor, height: lines.length * fontSize * opts.factor };
+  fontSize = Math.max(fontSize, opts.minFont);
+  return { lines, fontSize, lineHeight: Math.round(fontSize * factor), height: Math.round(lines.length * fontSize * factor) };
 }
 
-function paintCentered(ctx: Ctx, lines: string[], width: number, top: number, fontSize: number, lineHeight: number, weight: number, color: string) {
-  ctx.font = `${weight} ${fontSize}px ${FONT_STACK}`;
-  ctx.textAlign = 'center';
+function paintCaptionLine(ctx: Ctx, line: Word[], x: number, y: number, fontSize: number, accent: string) {
+  ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
+  ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
-  ctx.fillStyle = color;
-  lines.forEach((line, index) => ctx.fillText(line, width / 2, top + index * lineHeight));
-}
-
-function accentUnderline(ctx: Ctx, width: number, y: number, accent: string) {
-  ctx.strokeStyle = accent;
-  ctx.lineWidth = Math.max(4, Math.round(width * 0.006));
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(width / 2 - Math.round(width * 0.06), y);
-  ctx.lineTo(width / 2 + Math.round(width * 0.06), y);
-  ctx.stroke();
-  ctx.lineCap = 'butt';
+  const space = ctx.measureText(' ').width;
+  let cx = x;
+  for (const word of line) {
+    ctx.fillStyle = word.key ? accent : '#ffffff';
+    ctx.fillText(word.text, cx, y);
+    cx += ctx.measureText(word.text).width + space;
+  }
 }
 
 type Beat = { label: string; text: string };
@@ -183,121 +225,227 @@ function parseBeat(raw: string): Beat {
   return { label: '', text: raw.trim() };
 }
 
-// Shared beat layout: brand strip, GN badge, an optional section-label kicker, and the beat
-// line — centered as one group. The caller draws the background (photo or brand) beforehand.
-function drawBeatContent(ctx: Ctx, options: CardOptions, beat: Beat, width: number, height: number) {
-  drawGnBadge(ctx, width, height, options.logo);
-  // Brand strip on the badge's row (vertically centred on it), clear of the notch.
-  const badgeSize = Math.round(width * 0.085);
-  drawBrandStrip(ctx, width, badgeTop(width, height) + Math.round((badgeSize - width * 0.028) / 2));
+// ---- story beats -------------------------------------------------------------------------------
 
-  const kickerFont = Math.round(width * 0.03);
-  const hasLabel = beat.label.length > 0;
-  const kickerBlock = hasLabel ? kickerFont * 1.2 + Math.round(height * 0.02) : 0;
-
-  // Captions are short phrases; start large and let fitText shrink/wrap longer ones (up to 3 lines).
-  const fit = fitText(ctx, beat.text, {
-    maxWidth: width * 0.86,
-    maxHeight: height * 0.46,
-    baseFont: Math.round(width * 0.088),
-    minFont: Math.round(width * 0.044),
-    maxLines: 3,
-    weight: 800,
-    factor: 1.14,
-  });
-
-  const groupTop = (height - (kickerBlock + fit.height)) / 2 + Math.round(height * 0.02);
-
-  if (hasLabel) {
-    ctx.font = `800 ${kickerFont}px ${FONT_STACK}`;
-    ctx.letterSpacing = `${Math.round(kickerFont * 0.2)}px`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = options.accent;
-    ctx.fillText(beat.label, width / 2, groupTop);
-    ctx.letterSpacing = '0px';
-  }
-
-  const textTop = groupTop + kickerBlock;
-  paintCentered(ctx, fit.lines, width, textTop, fit.fontSize, fit.lineHeight, 800, '#ffffff');
-  // The kicker already carries the accent; only add the underline when there's no label.
-  if (!hasLabel) {
-    accentUnderline(ctx, width, textTop + fit.height + Math.round(height * 0.022), options.accent);
-  }
+// The readable band of the frame: under the logo, above the platform's caption / buttons
+// (Reels covers roughly the bottom third), inside the side crop.
+function safeZone(width: number, height: number) {
+  const tall = isTall(width, height);
+  const bug = bugRect(width, height);
+  return {
+    top: bug.y + bug.h + Math.round(tall ? height * 0.028 : width * 0.035),
+    bottom: tall ? height - Math.round(height * 0.32) : height - Math.round(width * 0.07),
+    side: Math.round(width * 0.08),
+  };
 }
 
-// A story beat shown over the (further-dimmed) photo for this beat.
-function renderBeatPhoto(options: CardOptions, beat: Beat, width: number, height: number, photo: HTMLImageElement | null) {
-  const canvas = makeCanvas(width, height);
-  const ctx = canvas.getContext('2d') as Ctx;
-  ctx.fillStyle = BG;
-  ctx.fillRect(0, 0, width, height);
-  if (photo) {
-    drawPhotoCover(ctx, photo, width, height);
-  } else {
-    drawPlaceholder(ctx, width, height);
-  }
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-  ctx.fillRect(0, 0, width, height);
-  const fade = ctx.createLinearGradient(0, height * 0.35, 0, height);
-  fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
-  fade.addColorStop(1, 'rgba(6, 6, 6, 0.88)');
-  ctx.fillStyle = fade;
-  ctx.fillRect(0, height * 0.35, width, height * 0.65);
-  drawBeatContent(ctx, options, beat, width, height);
-  return canvas;
-}
-
-// A story beat over real footage: a TRANSPARENT overlay (dimming, text, brand row, credit tag) —
-// the video itself is drawn underneath at export time, frame by frame.
-function renderBeatClipOverlay(options: CardOptions, beat: Beat, width: number, height: number, label: string) {
-  const canvas = makeCanvas(width, height);
-  const ctx = canvas.getContext('2d') as Ctx;
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
-  ctx.fillRect(0, 0, width, height);
-  const fade = ctx.createLinearGradient(0, height * 0.35, 0, height);
-  fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
-  fade.addColorStop(1, 'rgba(6, 6, 6, 0.85)');
-  ctx.fillStyle = fade;
-  ctx.fillRect(0, height * 0.35, width, height * 0.65);
-  drawBeatContent(ctx, options, beat, width, height);
+function drawChipRow(ctx: Ctx, label: string, index: number, count: number, x: number, y: number, rowH: number, width: number, accent: string): Rect[] {
+  const rects: Rect[] = [];
   if (label) {
-    // Credit tag under the brand row, left-aligned: "VIDEO: VOA · 2026 · Public domain".
-    const fontSize = Math.round(width * 0.022);
-    ctx.font = `600 ${fontSize}px ${FONT_STACK}`;
-    const text = label.length > 64 ? `${label.slice(0, 63)}…` : label;
-    const padX = Math.round(fontSize * 0.6);
-    const tagW = ctx.measureText(text).width + padX * 2;
-    const tagH = Math.round(fontSize * 1.9);
-    const x = Math.round(width * 0.055);
-    const y = badgeTop(width, height) + Math.round(width * 0.085) + Math.round(height * 0.014);
-    roundRect(ctx, x, y, tagW, tagH, Math.round(tagH * 0.32));
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+    const font = Math.round(rowH * 0.47);
+    ctx.font = `800 ${font}px ${FONT_STACK}`;
+    ctx.letterSpacing = `${Math.round(font * 0.14)}px`;
+    const textW = ctx.measureText(label).width;
+    const padX = Math.round(rowH * 0.48);
+    const chipW = Math.round(textW + padX * 2);
+    roundRect(ctx, x, y, chipW, rowH, rowH / 2);
+    ctx.fillStyle = accent;
     ctx.fill();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.fillStyle = '#0b0b0b';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(text, x + padX, y + tagH / 2 + 1);
+    ctx.fillText(label, x + padX, y + rowH / 2 + 1);
+    ctx.letterSpacing = '0px';
+    rects.push({ x, y, w: chipW, h: rowH });
   }
-  return canvas;
+  // Progress dashes, right-aligned: where this beat sits in the story.
+  if (count > 1) {
+    const dashH = Math.max(6, Math.round(width * 0.0075));
+    const dash = Math.round(width * 0.03);
+    const current = Math.round(dash * 1.9);
+    const gap = Math.round(width * 0.011);
+    const total = dash * (count - 1) + current + gap * (count - 1);
+    let dx = width - x - total;
+    const dy = Math.round(y + (rowH - dashH) / 2);
+    for (let i = 0; i < count; i += 1) {
+      const w = i === index ? current : dash;
+      roundRect(ctx, dx, dy, w, dashH, dashH / 2);
+      ctx.fillStyle = i <= index ? accent : 'rgba(255, 255, 255, 0.28)';
+      ctx.globalAlpha = i < index ? 0.55 : 1;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      dx += w + gap;
+    }
+    rects.push({ x: width - x - total, y: dy, w: total, h: dashH });
+  }
+  return rects;
 }
 
-// A story beat on the brand background (no photo).
-function renderBeatBrand(options: CardOptions, beat: Beat, width: number, height: number) {
-  const canvas = makeCanvas(width, height);
-  const ctx = canvas.getContext('2d') as Ctx;
-  ctx.fillStyle = BG;
-  ctx.fillRect(0, 0, width, height);
-  const glow = ctx.createRadialGradient(width * 0.5, height * 0.32, 0, width * 0.5, height * 0.32, width * 0.75);
-  glow.addColorStop(0, 'rgba(243, 196, 87, 0.09)');
+function drawCreditTag(ctx: Ctx, label: string, frame: Rect, width: number): Rect {
+  const fontSize = Math.round(width * 0.02);
+  ctx.font = `600 ${fontSize}px ${FONT_STACK}`;
+  const text = label.length > 60 ? `${label.slice(0, 59)}…` : label;
+  const padX = Math.round(fontSize * 0.6);
+  const tagW = Math.min(frame.w - 2 * padX, ctx.measureText(text).width + padX * 2);
+  const tagH = Math.round(fontSize * 1.8);
+  const x = frame.x + padX;
+  const y = frame.y + frame.h - tagH - padX;
+  roundRect(ctx, x, y, tagW, tagH, Math.round(tagH * 0.32));
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + padX, y + tagH / 2 + 1, tagW - padX * 2);
+  return { x, y, w: tagW, h: tagH };
+}
+
+function drawBackdropGlow(ctx: Ctx, width: number, height: number, strength: number) {
+  const glow = ctx.createRadialGradient(width * 0.5, height * 0.3, 0, width * 0.5, height * 0.3, width * 0.8);
+  glow.addColorStop(0, `rgba(243, 196, 87, ${strength})`);
   glow.addColorStop(1, 'rgba(243, 196, 87, 0)');
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, width, height);
-  drawBeatContent(ctx, options, beat, width, height);
-  return canvas;
+  const fade = ctx.createLinearGradient(0, height * 0.55, 0, height);
+  fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
+  fade.addColorStop(1, 'rgba(6, 6, 6, 0.7)');
+  ctx.fillStyle = fade;
+  ctx.fillRect(0, height * 0.55, width, height * 0.45);
 }
 
-// Closing card: brand mark + follow call-to-action + source line.
+function renderBeat(options: CardOptions, beat: Beat, index: number, count: number, media: BeatMedia, width: number, height: number): VideoScene {
+  const clip = isBeatClip(media) ? media : null;
+  const photo = clip ? null : (media as HTMLImageElement | null) ?? options.photo;
+  const source = clip ? clip.video : photo;
+  const zone = safeZone(width, height);
+  const tall = isTall(width, height);
+  const innerW = width - zone.side * 2;
+  const zoneH = zone.bottom - zone.top;
+
+  const overlay = makeCanvas(width, height);
+  const octx = overlay.getContext('2d') as Ctx;
+
+  const rowH = Math.round(width * 0.054);
+  const gapRow = Math.round(tall ? height * 0.018 : width * 0.03);
+  const gapFrame = Math.round(tall ? height * 0.026 : width * 0.04);
+  const minFrameH = source ? Math.round(innerW * 0.5) : 0;
+
+  const fit = fitCaption(octx, beat.text, {
+    maxWidth: innerW,
+    maxHeight: (source ? zoneH - minFrameH - gapFrame : zoneH) - rowH - gapRow,
+    baseFont: Math.round(width * (source ? 0.074 : 0.092)),
+    minFont: Math.round(width * 0.046),
+    maxLines: source ? 4 : 5,
+  });
+  const textBlock = rowH + gapRow + fit.height;
+
+  let frame: MediaFrame | undefined;
+  let rowY: number;
+  if (source) {
+    const size = mediaSize(source);
+    const aspect = size.w > 0 && size.h > 0 ? size.h / size.w : 0.5625;
+    const want = innerW * Math.max(0.5625, Math.min(1, aspect)); // 16:9 … 1:1, never a tall sliver
+    const frameH = Math.round(Math.max(minFrameH, Math.min(want, zoneH - gapFrame - textBlock)));
+    const group = frameH + gapFrame + textBlock;
+    const top = Math.round(zone.top + Math.max(0, zoneH - group) * 0.4);
+    frame = { x: zone.side, y: top, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
+    rowY = top + frameH + gapFrame;
+  } else {
+    rowY = Math.round(zone.top + Math.max(0, zoneH - textBlock) * 0.42);
+  }
+
+  // Text layer: chip row, then the caption lines — each its own piece so they slide in in turn.
+  const pieces: ScenePiece[] = [];
+  const rowRects = drawChipRow(octx, beat.label, index, count, zone.side, rowY, rowH, width, options.accent);
+  rowRects.forEach((r) => pieces.push({ ...r, delayMs: 0 }));
+  const textTop = rowY + rowH + gapRow;
+  fit.lines.forEach((line, i) => {
+    const y = textTop + i * fit.lineHeight;
+    paintCaptionLine(octx, line, zone.side, y, fit.fontSize, options.accent);
+    const pad = Math.round(fit.fontSize * 0.08);
+    pieces.push({ x: 0, y: y - pad, w: width, h: fit.lineHeight, delayMs: STAGGER_MS * (i + 1) });
+  });
+  if (clip?.label && frame) {
+    pieces.push({ ...drawCreditTag(octx, clip.label, frame, width), delayMs: 0 });
+  }
+
+  // Backdrop: the beat's own photo, blurred and darkened (clips get the same treatment live, per
+  // frame — so this layer is only the tint), plus a soft shadow under the frame.
+  const bitmap = makeCanvas(width, height);
+  const bctx = bitmap.getContext('2d') as Ctx;
+  if (!clip) {
+    bctx.fillStyle = BG;
+    bctx.fillRect(0, 0, width, height);
+    if (photo) drawBlurredCover(bctx, photo, width, height);
+  }
+  bctx.fillStyle = source ? 'rgba(6, 6, 6, 0.72)' : 'rgba(6, 6, 6, 0)';
+  bctx.fillRect(0, 0, width, height);
+  drawBackdropGlow(bctx, width, height, source ? 0.08 : 0.12);
+  if (frame) {
+    bctx.save();
+    bctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+    bctx.shadowBlur = Math.round(width * 0.05);
+    bctx.shadowOffsetY = Math.round(width * 0.014);
+    roundRect(bctx, frame.x, frame.y, frame.w, frame.h, frame.r);
+    bctx.fillStyle = '#000000';
+    bctx.fill();
+    bctx.restore();
+  }
+
+  const kind: SceneKind = clip ? 'beat-clip' : photo ? 'beat-photo' : 'beat-brand';
+  return { bitmap, durationMs: 3200, kind, clip: clip ?? undefined, frame, overlay, pieces };
+}
+
+/** The beat's photo / clip inside its rounded frame, with a slow push-in (p = 0…1 through the scene). */
+export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame, p: number, zoom: number, offsetX: number) {
+  const source = frame.clip ? frame.clip.video : frame.photo;
+  if (!source) return;
+  const { w: sw, h: sh } = mediaSize(source);
+  if (!sw || !sh) return;
+  const scale = Math.max(frame.w / sw, frame.h / sh) * (1 + zoom * 1.6 * easeOutCubic(clamp01(p)));
+  const dw = sw * scale;
+  const dh = sh * scale;
+  const x = frame.x + offsetX;
+  ctx.save();
+  roundRect(ctx as Ctx, x, frame.y, frame.w, frame.h, frame.r);
+  ctx.clip();
+  // Photos anchor toward the top (faces); footage stays centred.
+  ctx.drawImage(source, x + (frame.w - dw) / 2, frame.y + (frame.h - dh) * (frame.clip ? 0.5 : 0.3), dw, dh);
+  ctx.restore();
+  roundRect(ctx as Ctx, x, frame.y, frame.w, frame.h, frame.r);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+/** A beat's text layer: pieces slide up and fade in one after another, then it holds. */
+export function drawOverlay(ctx: CanvasRenderingContext2D, scene: VideoScene, height: number, localMs: number, offsetX: number) {
+  const overlay = scene.overlay;
+  if (!overlay) return;
+  const pieces = scene.pieces ?? [];
+  const end = pieces.reduce((max, piece) => Math.max(max, piece.delayMs), 0) + ENTRANCE_MS;
+  if (pieces.length === 0 || localMs >= end) {
+    ctx.drawImage(overlay, offsetX, 0);
+    return;
+  }
+  for (const piece of pieces) {
+    const t = clamp01((localMs - piece.delayMs) / ENTRANCE_MS);
+    if (t <= 0) continue;
+    const a = easeOutCubic(t);
+    const w = Math.min(piece.w, overlay.width - piece.x);
+    const h = Math.min(piece.h, overlay.height - piece.y);
+    if (w <= 0 || h <= 0) continue;
+    ctx.save();
+    ctx.globalAlpha *= a;
+    ctx.drawImage(overlay, piece.x, piece.y, w, h, piece.x + offsetX, piece.y + (1 - a) * height * 0.024, w, h);
+    ctx.restore();
+  }
+}
+
+// ---- closing card ------------------------------------------------------------------------------
+
+// Closing card: brand mark + follow call-to-action + source line. (The fixed logo fades out here,
+// so this big mark is still the only one on screen.)
 function renderCta(options: CardOptions, width: number, height: number) {
   const canvas = makeCanvas(width, height);
   const ctx = canvas.getContext('2d') as Ctx;
@@ -309,28 +457,10 @@ function renderCta(options: CardOptions, width: number, height: number) {
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, width, height);
 
-  // Centered badge.
   const size = Math.round(width * 0.2);
   const bx = (width - size) / 2;
   const by = Math.round(height * 0.28);
-  roundRect(ctx, bx, by, size, size, Math.round(size * 0.22));
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-  ctx.lineWidth = Math.max(3, Math.round(width * 0.005));
-  ctx.stroke();
-  if (options.logo) {
-    const pad = Math.round(size * 0.18);
-    const inner = size - pad * 2;
-    const scale = Math.min(inner / options.logo.width, inner / options.logo.height);
-    ctx.drawImage(options.logo, bx + (size - options.logo.width * scale) / 2, by + (size - options.logo.height * scale) / 2, options.logo.width * scale, options.logo.height * scale);
-  } else {
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `800 ${Math.round(size * 0.42)}px ${FONT_STACK}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('GN', width / 2, by + size / 2 + size * 0.03);
-  }
+  drawLogoMark(ctx, bx, by, size, options.logo, 'rgba(255, 255, 255, 0.05)', Math.max(3, Math.round(width * 0.005)));
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
@@ -346,18 +476,19 @@ function renderCta(options: CardOptions, width: number, height: number) {
   if (source) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
     ctx.font = `500 ${Math.round(width * 0.024)}px ${FONT_STACK}`;
-    ctx.fillText(source.length > 70 ? `${source.slice(0, 69)}…` : source, width / 2, height - Math.round(height * 0.08));
+    const y = isTall(width, height) ? height - Math.round(height * 0.36) : height - Math.round(height * 0.08);
+    ctx.fillText(source.length > 70 ? `${source.slice(0, 69)}…` : source, width / 2, Math.max(y, by + size + Math.round(height * 0.17)));
   }
   return canvas;
 }
 
-// Build the full scene list. No beats → a single hero scene (today's behavior, unchanged).
+// Build the full scene list. No beats → a single hero scene.
 // beatPhotos supplies a per-beat image OR news clip (index-aligned to the beats); each beat falls
 // back to the card's main photo, then to the brand background, so a partial list still works.
 export function buildScenes(options: CardOptions, beats: string[], beatPhotos: BeatMedia[] = []): VideoScene[] {
   const { width, height } = formatSizes[options.format];
   const hero = makeCanvas(width, height);
-  drawCard(hero, options);
+  drawCard(hero, { ...options, brandMarks: false }); // the video's one logo is drawn on top
 
   const clean = beats.map((beat) => beat.trim()).filter(Boolean).slice(0, 6);
   if (clean.length === 0) {
@@ -366,18 +497,7 @@ export function buildScenes(options: CardOptions, beats: string[], beatPhotos: B
 
   const scenes: VideoScene[] = [{ bitmap: hero, durationMs: 3500, kind: 'hero' }];
   clean.map(parseBeat).forEach((beat, index) => {
-    const media = beatPhotos[index];
-    if (isBeatClip(media)) {
-      scenes.push({ bitmap: renderBeatClipOverlay(options, beat, width, height, media.label), durationMs: 3200, kind: 'beat-clip', clip: media });
-      return;
-    }
-    const photo = media ?? options.photo;
-    const onPhoto = photo !== null;
-    scenes.push({
-      bitmap: onPhoto ? renderBeatPhoto(options, beat, width, height, photo) : renderBeatBrand(options, beat, width, height),
-      durationMs: 3200,
-      kind: onPhoto ? 'beat-photo' : 'beat-brand',
-    });
+    scenes.push(renderBeat(options, beat, index, clean.length, beatPhotos[index] ?? null, width, height));
   });
   scenes.push({ bitmap: renderCta(options, width, height), durationMs: 2600, kind: 'cta' });
   return scenes;

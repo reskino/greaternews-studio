@@ -1,6 +1,6 @@
 import type { CardOptions } from './cardEngine';
 import { formatSizes } from './cardEngine';
-import { buildScenes } from './videoScenes';
+import { buildScenes, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay } from './videoScenes';
 import type { BeatMedia, VideoScene } from './videoScenes';
 import { scheduleBed } from './videoAudio';
 import type { VideoSound } from './videoAudio';
@@ -73,14 +73,34 @@ function easeOutCubic(t: number) {
   return 1 - Math.pow(1 - t, 3);
 }
 
+const SIGN_OFF = 'Follow GreaterNews. News you can trust.';
+
+// A sign-off sentence the script already carries ("Follow GreaterNews.", "News you can trust.",
+// "Follow GreaterNews for more updates.") — dropped, because SIGN_OFF is always added once at the end.
+const SIGN_OFF_SENTENCE = /^(?:and\s+)?(?:(?:follow|stay with|subscribe to)\s+greater\s*news\b|news you can trust\b)/i;
+
+export function stripSignOff(line: string) {
+  // Sentence pieces re-join to the exact original text, so "U.S." or "$3.5m" survive the split.
+  const pieces = line.match(/[^.!?]+[.!?]*\s*|[.!?]+\s*/g) ?? [];
+  return pieces
+    .filter((piece) => !SIGN_OFF_SENTENCE.test(piece.trim()))
+    .join('')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 // The spoken script: headline (hook) → the fuller narration if provided, otherwise the on-screen
 // beat lines (labels stripped) → close. Decoupling narration from the captions lets the voice tell
-// the whole story while the slides stay short and readable.
-function voiceoverText(options: CardOptions, scenes: string[], narration?: string[]) {
+// the whole story while the slides stay short and readable. The close is said exactly once.
+export function voiceoverText(headline: string, scenes: string[], narration?: string[]) {
   const spoken = (narration && narration.length ? narration : scenes)
-    .map((line) => line.replace(/^\s*\[[^\]]*\]\s*/, '').trim())
+    .map((line) => stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, '')))
     .filter(Boolean);
-  return [options.headline.trim(), ...spoken, 'Follow GreaterNews. News you can trust.'].filter(Boolean).join('. ');
+  return [headline.trim(), ...spoken]
+    .filter(Boolean)
+    .map((line) => line.replace(/[.!?]*\s*$/, ''))
+    .concat(SIGN_OFF)
+    .join('. ');
 }
 
 // Fetch narration and decode it to a 48k AudioBuffer. No live AudioContext needed — an
@@ -116,9 +136,25 @@ function drawClipScene(ctx: CanvasRenderingContext2D, scene: VideoScene, width: 
   ctx.drawImage(scene.bitmap, offsetX, 0, width, height);
 }
 
-function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, p: number, zoom: number, offsetX: number) {
-  if (scene.clip) drawClipScene(ctx, scene, width, height, p, zoom, offsetX);
-  else drawScene(ctx, scene.bitmap, width, height, p, zoom, offsetX);
+// A story beat: backdrop (clips: their live frame, blurred, under the tint), the media frame with a
+// slow push-in, then the text layer sliding in.
+function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number) {
+  const p = localMs / scene.durationMs;
+  if (scene.clip) {
+    ctx.save();
+    ctx.translate(offsetX, 0);
+    drawBlurredCover(ctx, scene.clip.video, width, height);
+    ctx.restore();
+  }
+  ctx.drawImage(scene.bitmap, offsetX, 0, width, height);
+  if (scene.frame) drawMediaFrame(ctx, scene.frame, p, zoom, offsetX);
+  drawOverlay(ctx, scene, height, localMs, offsetX);
+}
+
+function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number) {
+  if (scene.overlay) drawBeat(ctx, scene, width, height, localMs, zoom, offsetX);
+  else if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
+  else drawScene(ctx, scene.bitmap, width, height, localMs / scene.durationMs, zoom, offsetX);
 }
 
 // Clip frames advance at 15fps (each needs a seek) — smooth enough for footage, half the seeks.
@@ -247,10 +283,10 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voiceBuffer: A
     const a = inTransition ? easeOutCubic((style.transitionMs - remaining) / style.transitionMs) : 0;
 
     if (inTransition && style.transition === 'slide') {
-      drawAny(ctx!, built[index], width, height, local / duration, style.zoom, -width * a);
+      drawAny(ctx!, built[index], width, height, local, style.zoom, -width * a);
       drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, width * (1 - a));
     } else {
-      drawAny(ctx!, built[index], width, height, local / duration, style.zoom, 0);
+      drawAny(ctx!, built[index], width, height, local, style.zoom, 0);
       if (inTransition && style.transition === 'crossfade') {
         ctx!.save();
         ctx!.globalAlpha = a;
@@ -258,6 +294,12 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voiceBuffer: A
         ctx!.restore();
       }
     }
+
+    // The video's ONE logo, fixed (it doesn't zoom or slide with the scenes). The closing card
+    // carries a big mark of its own, so this one fades out as that card comes in.
+    const onCta = built[index].kind === 'cta';
+    const intoCta = inTransition && built[index + 1].kind === 'cta';
+    drawBrandBug(ctx!, width, height, options.logo, onCta ? 0 : intoCta ? 1 - a : 1);
   }
 
   return { width, height, built, totalMs, stage, paint, prepare, playLive };
@@ -591,7 +633,7 @@ export async function exportCardVideo(
   let voiceBuffer: AudioBuffer | null = null;
   if (voice !== 'none') {
     try {
-      voiceBuffer = await fetchVoiceover(voice, voiceoverText(options, scenes, config.narration), config.voiceName);
+      voiceBuffer = await fetchVoiceover(voice, voiceoverText(options.headline, scenes, config.narration), config.voiceName);
     } catch {
       voiceBuffer = null;
     }

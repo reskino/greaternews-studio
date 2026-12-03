@@ -23,6 +23,9 @@ export type CardOptions = {
   // Lifts the whole text block by resizing the photo zone, so the heading moves even when
   // the text already fills its zone. Bounded so the layout stays valid at the extremes.
   headlineShift?: number;
+  // false = leave out the corner badge and the GREATERNEWS strip. Videos carry ONE logo of their
+  // own (a fixed top-centre mark, see videoScenes.ts), so the hero card drops its marks there.
+  brandMarks?: boolean;
 };
 
 // How much of the card height the manual nudge can add to / remove from the photo zone.
@@ -422,6 +425,9 @@ function drawBase(ctx: CanvasCtx, width: number, height: number, photoHeight: nu
 }
 
 function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
+  if (options.brandMarks === false) {
+    return;
+  }
   const badgeSize = Math.round(width * 0.085);
   const badgeX = width - Math.round(width * 0.055) - badgeSize;
   const badgeMargin = options.format === 'story'
@@ -457,8 +463,20 @@ function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
   }
 }
 
-function drawBrandStrip(ctx: CanvasCtx, width: number, y: number) {
+function drawBrandStrip(ctx: CanvasCtx, width: number, y: number, options: CardOptions) {
   const brandFontSize = Math.round(width * 0.028);
+  if (options.brandMarks === false) {
+    // Same spacing, no wordmark: a short accent rule keeps the photo / headline seam.
+    ctx.strokeStyle = options.accent;
+    ctx.lineWidth = Math.max(4, Math.round(width * 0.005));
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(width / 2 - Math.round(width * 0.04), y + brandFontSize * 0.55);
+    ctx.lineTo(width / 2 + Math.round(width * 0.04), y + brandFontSize * 0.55);
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+    return y + brandFontSize;
+  }
   ctx.font = `700 ${brandFontSize}px ${FONT_STACK}`;
   ctx.letterSpacing = `${Math.round(brandFontSize * 0.28)}px`;
   ctx.textAlign = 'center';
@@ -543,7 +561,7 @@ function drawHeadlineTemplate(ctx: CanvasCtx, width: number, height: number, opt
   const photoHeight = Math.round(height * photoZoneFactor(baseFactor, options.headlineShift));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
-  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006));
+  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
 
   const groupTop = brandBottom + Math.round(height * 0.024);
   const available = height - bottomReserve(height, options) - groupTop;
@@ -559,7 +577,7 @@ function drawUpdateTemplate(ctx: CanvasCtx, width: number, height: number, optio
   const photoHeight = Math.round(height * photoZoneFactor(options.format === 'square' ? 0.48 : 0.56, options.headlineShift));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
-  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006));
+  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
 
   const groupTop = brandBottom + Math.round(height * 0.018);
   const chipFontSize = Math.round(width * 0.024);
@@ -579,7 +597,7 @@ function drawQuoteTemplate(ctx: CanvasCtx, width: number, height: number, option
   const photoHeight = Math.round(height * (options.format === 'square' ? 0.42 : 0.5));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
-  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006));
+  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
 
   const glyphSize = Math.round(width * 0.13);
   ctx.font = `800 ${glyphSize}px Georgia, serif`;
@@ -620,7 +638,7 @@ function drawStatTemplate(ctx: CanvasCtx, width: number, height: number, options
   const photoHeight = Math.round(height * (options.format === 'square' ? 0.36 : 0.44));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
-  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006));
+  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
 
   const statValue = options.statValue.trim() || '0';
   let statFontSize = Math.round(width * 0.17);
@@ -659,7 +677,7 @@ function drawRecapTemplate(ctx: CanvasCtx, width: number, height: number, option
   const photoHeight = Math.round(height * (options.format === 'square' ? 0.26 : 0.3));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
-  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006));
+  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
 
   ctx.font = `800 ${Math.round(width * 0.05)}px ${FONT_STACK}`;
   ctx.textAlign = 'center';
@@ -748,7 +766,7 @@ function drawPostTemplate(ctx: CanvasCtx, width: number, height: number, options
   const photoHeight = Math.round(height * (options.format === 'square' ? 0.24 : 0.28));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
-  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006));
+  const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
 
   const name = options.attribution.trim() || 'Name of the speaker';
   const postHandle = options.postHandle.trim();

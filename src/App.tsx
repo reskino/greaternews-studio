@@ -11,7 +11,7 @@ import type { CommandMode, LiveFeedState, PostedLogEntry, StoryCategory, StoryDr
 import StepHead, { Panel } from './ui/StepHead';
 import { usePostedLog } from './usePostedLog';
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 // The GreaterNews helper on this PC (scripts/resolver.py) — holds the Claude key for one-click drafting.
 const CLAUDE_HELPER = 'http://localhost:5199';
 const today = new Date().toISOString().slice(0, 10);
