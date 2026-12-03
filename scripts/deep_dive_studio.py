@@ -7,7 +7,7 @@ the shared design system src/ui/gn-ui.css (inlined per request — edit either a
 AI: Claude first (secrets.json anthropic.api_key, see claude_client.py), Groq as the fallback.
 From there you can:
   - Find hot stories   (Serper headlines, ranked by Claude -> Groq fallback)
-  - Research a topic  (claude CLI on the API key -> CLI login fallback; writes a cited brief + spec)
+  - Research a topic  (Claude API -> Claude Code login -> Groq web search; writes a cited brief + spec)
   - Review/edit the brief and the chapters/settings
   - Build the video   (ElevenLabs/Groq voice, captions, b-roll, ffmpeg)
   - Preview it inline
@@ -26,6 +26,7 @@ import shutil
 import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -85,8 +86,27 @@ def serper_news(query, gl=None):
     return r.json().get("news", [])
 
 
+MAX_AGE_DAYS = 3
+
+
+def _age_days(when):
+    """Age in days of a news-feed date ('5 hours ago', '2 weeks ago', '23 Jun 2026', 'Aug 11, 2026');
+    None when it can't be read."""
+    when = (when or "").strip()
+    m = re.match(r"(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago", when, re.I)
+    if m:
+        per = {"minute": 0, "hour": 0, "day": 1, "week": 7, "month": 30, "year": 365}[m.group(2).lower()]
+        return int(m.group(1)) * per
+    for fmt in ("%d %b %Y", "%b %d, %Y", "%d %B %Y", "%B %d, %Y"):
+        try:
+            return (date.today() - datetime.strptime(when, fmt).date()).days
+        except ValueError:
+            continue
+    return None
+
+
 def trending_stories():
-    """Scan the buckets (in parallel) and return a deduped list of current headlines."""
+    """Scan the buckets (in parallel) and return a deduped list of current headlines (≤ 3 days old)."""
     def fetch(bucket):
         label, query, gl = bucket
         try:
@@ -104,6 +124,9 @@ def trending_stories():
             key = title.lower()[:60]
             if not title or key in seen:
                 continue
+            age = _age_days(n.get("date", ""))
+            if age is not None and age > MAX_AGE_DAYS:
+                continue   # the news feed mixes in old and recycled stories (e.g. a 2020 death re-posted as "breaking")
             seen.add(key)
             out.append({"bucket": label, "title": title,
                         "source": n.get("source", ""), "date": n.get("date", ""),
@@ -149,8 +172,8 @@ def curate(stories, want=6):
 
 
 def _curate_prompt(stories, want):
-    listing = "\n".join(
-        f"{i}. [{s['bucket']}] {s['title']} - {s.get('source', '')}"
+    listing = f"Today is {date.today():%A %d %B %Y}.\n" + "\n".join(
+        f"{i}. [{s['bucket']}] {s['title']} - {s.get('source', '')}" + (f" ({s['date']})" if s.get("date") else "")
         for i, s in enumerate(stories))
     system = (
         "You are the commissioning editor for GreaterNews, a Ghana-first channel making 1-3 minute "
@@ -180,25 +203,16 @@ def _curate_prompt(stories, want):
 
 
 def groq_curate(stories, want=6):
-    """Fallback editorial triage on Groq's free Llama model (same prompt as Claude gets)."""
-    g = _secrets().get("groq", {})
-    key = g.get("api_key")
-    if not key or not stories:
+    """Fallback editorial triage on Groq (same prompt as Claude gets). groq_client picks a model the
+    account can use now — the old default, llama-3.3-70b-versatile, was retired and broke this."""
+    if not stories:
         return []
-    model = g.get("llm_model", "llama-3.3-70b-versatile")
+    from groq_client import GroqUnavailable, groq_json
     system, user = _curate_prompt(stories, want)
     try:
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model": model, "temperature": 0.3,
-                  "response_format": {"type": "json_object"},
-                  "messages": [{"role": "system", "content": system},
-                               {"role": "user", "content": user}]},
-            timeout=45)
-        r.raise_for_status()
-        return _picks_from(json.loads(r.json()["choices"][0]["message"]["content"]), stories)
-    except Exception:
+        return _picks_from(groq_json(system, user, CURATE_SCHEMA, max_tokens=3000, patience=150), stories)
+    except GroqUnavailable as e:
+        print(f"  curate: Groq failed too ({e})")
         return []
 
 
@@ -304,7 +318,97 @@ def run_research(topic, length="auto"):
     if ok:  # preserve this spec alongside the others
         os.makedirs(os.path.join(DD, "specs"), exist_ok=True)
         shutil.copy(SPEC, os.path.join(DD, "specs", f"{slug}.json"))
-    return {"ok": ok, "engine": engine, "slug": slug, "log": (log + cli_log) or "research failed"}
+        return {"ok": ok, "engine": engine, "slug": slug, "log": (log + cli_log) or "research failed"}
+    print("  research: Claude API and Claude Code login both failed — trying Groq")
+    g = groq_deep_dive(topic, slug, prompt)
+    return {"ok": g["ok"], "engine": g["engine"], "slug": slug, "log": log + cli_log + g["log"]}
+
+
+DD_SPEC_SCHEMA = {"type": "object", "properties": {
+    "slug": {"type": "string"},
+    "cover": {"type": "object", "properties": {"headline": {"type": "string"}, "highlight": {"type": "string"},
+                                               "subline": {"type": "string"}, "query": {"type": "string"}}},
+    "post": {"type": "object", "properties": {
+        "caption": {"type": "string"}, "body": {"type": "string"},
+        "sources": {"type": "array", "items": {"type": "object", "properties": {
+            "name": {"type": "string"}, "url": {"type": "string"}}}},
+        "cta": {"type": "string"}, "hashtags": {"type": "array", "items": {"type": "string"}}}},
+    "chapters": {"type": "array", "items": {"type": "object", "properties": {
+        "say": {"type": "string"},
+        "visual": {"type": "object", "properties": {"type": {"type": "string"}, "query": {"type": "string"}}}}}}},
+    "required": ["slug", "cover", "post", "chapters"]}
+
+
+def groq_deep_dive(topic, slug, prompt):
+    """Last-resort Deep Dive research on Groq, the same job in two steps that fit its free tier:
+    (1) web research written up as the cited brief; every reference link is opened and dead or
+    invented ones are removed; (2) the spec, from the brief only, under the same instructions Claude
+    gets. Returns {"ok", "engine", "log"}."""
+    from groq_client import GroqUnavailable, groq_json, groq_research, text_models
+    from groq_news import link_status
+    notes = []
+    try:
+        brief, model = groq_research(
+            f"Today is {date.today():%A %d %B %Y}. You are the GreaterNews deep-dive researcher. Search the web now "
+            f"and research this story for a Ghana-first news channel: \"{topic}\". Verify each fact with 2+ "
+            "independent current sources. The news hook must be from the last few days: if the latest reporting you "
+            "find is older than a week, start the brief with the line STALE: and the date of the latest report. "
+            "Older events are background only, and must be dated as past. Never invent facts, quotes, numbers or "
+            "URLs: use only pages you found.\nWrite the cited brief in markdown, "
+            "under 900 words: '# <title>', a one-line summary, '## Ghana / Africa angle' (if relevant), "
+            "'## Timeline', '## Key facts' (each ending with its reference number like [1]), '## The numbers', "
+            "'## What's next', and '## References': a numbered list, one per line: [n] Outlet — headline — full URL.",
+            max_tokens=5000)
+    except GroqUnavailable as e:
+        return {"ok": False, "engine": "", "log": f"[Groq] research failed: {e}\n"}
+    if re.match(r"\s*\**STALE", brief):
+        return {"ok": False, "engine": "", "log": f"[Groq] not current news — {brief.strip().splitlines()[0][:160]}\n"}
+    urls = list(dict.fromkeys(re.findall(r"https?://[^\s)\]>\"']+", brief)))
+    with ThreadPoolExecutor(8) as pool:
+        status = dict(zip(urls, pool.map(link_status, urls)))
+    good = [u for u in urls if status[u] == "ok"]
+    dead = [u for u in urls if status[u] != "ok"]
+    for u in dead:   # an invented or dead link must not be published as a reference
+        brief = brief.replace(u, "(link did not open — removed)")
+    notes.append(f"[Groq] researched via {model}: {len(good)} working reference link(s), {len(dead)} removed")
+    if len(good) < 2:
+        return {"ok": False, "engine": "", "log": "\n".join(notes) + "\n[Groq] fewer than 2 working sources — not used\n"}
+    delivery = (" DELIVERY: you cannot write files. The brief (1) is ALREADY WRITTEN, below; use only its facts "
+                "and only these source URLs: " + ", ".join(good[:8]) + ". Return ONLY the spec object (2) as JSON.\n\n"
+                "THE BRIEF:\n" + brief[:6000])
+    try:
+        spec = groq_json("You are the GreaterNews deep-dive producer. You turn a cited research brief into the video "
+                         "spec. Never add facts that are not in the brief.", prompt + delivery, DD_SPEC_SCHEMA,
+                         max_tokens=3800, patience=300)
+    except GroqUnavailable as e:
+        return {"ok": False, "engine": "", "log": "\n".join(notes) + f"\n[Groq] spec failed: {e}\n"}
+    chapters = [c for c in spec.get("chapters") or [] if isinstance(c, dict) and str(c.get("say") or "").strip()]
+    if len(chapters) < 4:
+        return {"ok": False, "engine": "", "log": "\n".join(notes) + "\n[Groq] the spec had too few chapters\n"}
+    for c in chapters:
+        v = c.get("visual") if isinstance(c.get("visual"), dict) else {}
+        c["visual"] = {"type": v.get("type") if v.get("type") in ("broll", "still", "clip") else "still",
+                       "query": str(v.get("query") or topic)}
+    if not re.search(r"follow greater\s*news", chapters[-1]["say"], re.I):
+        chapters[-1]["say"] = chapters[-1]["say"].rstrip() + " Follow GreaterNews, news you can trust."
+    post = spec.get("post") if isinstance(spec.get("post"), dict) else {}
+    sources = [s for s in post.get("sources") or [] if isinstance(s, dict) and s.get("url") in good]
+    if not sources:
+        sources = [{"name": urllib.parse.urlparse(u).hostname.replace("www.", ""), "url": u} for u in good[:4]]
+    post.update(sources=sources, cta=post.get("cta") or "Follow GreaterNews - news you can trust.",
+                hashtags=post.get("hashtags") or ["#GreaterNews", "#Ghana", "#Explainer"])
+    out = {"slug": slug, "captions": "highlight", "music": "generated", "voice": "groq", "groq_voice": "hannah",
+           "cover": spec.get("cover") or {"headline": topic[:60], "highlight": "", "subline": "", "query": topic},
+           "post": post, "chapters": chapters}
+    with open(os.path.join(DD, f"{slug}.md"), "w", encoding="utf-8", newline="\n") as h:
+        h.write(brief.rstrip() + "\n\n_Researched by the Groq fallback (Claude was unavailable); every reference "
+                "link was opened before use._\n")
+    with open(SPEC, "w", encoding="utf-8", newline="\n") as h:
+        json.dump(out, h, indent=2, ensure_ascii=False)
+    os.makedirs(os.path.join(DD, "specs"), exist_ok=True)
+    shutil.copy(SPEC, os.path.join(DD, "specs", f"{slug}.json"))
+    engine = f"Groq fallback ({model} web search + {text_models()[0] if text_models() else '?'})"
+    return {"ok": True, "engine": engine, "log": "\n".join(notes) + f"\n[Groq] spec: {len(chapters)} chapters\n"}
 
 
 class H(BaseHTTPRequestHandler):

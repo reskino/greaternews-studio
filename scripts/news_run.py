@@ -16,6 +16,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -99,7 +100,8 @@ API_DELIVERY = (
 
 
 def research(label, slot):
-    """Claude API (hosted web search, the API credit) writes the pack/cards/queue; claude CLI login as fallback."""
+    """Claude API (hosted web search, the API credit) writes the pack/cards/queue; the claude CLI login is the
+    first fallback, and Groq (groq_news.py: same rules, same files, done in small steps) the last."""
     template = open(os.path.join(ROOT, "scripts", "news_run_prompt.md"), encoding="utf-8").read()
     rules = SLOT_RULES[slot].replace("{LABEL}", label).replace("{TODAY}", date.today().isoformat())
     prompt = template.replace("{SLOT_RULES}", rules).replace("{LABEL}", label)
@@ -135,7 +137,20 @@ def research(label, slot):
     out += cli_out
     with open(LOG, "a", encoding="utf-8") as h:
         h.write(out[-6000:] + "\n")
-    return ok, engine, out
+    if ok:
+        return ok, engine, out
+
+    # Last resort: Groq (the other provider) does the same job in small steps — see groq_news.py.
+    why = out.strip().splitlines()[-1][:160] if out.strip() else "no reply"
+    log(f"Claude CLI login failed too ({why}) — trying the Groq fallback")
+    try:
+        from groq_news import groq_daily_pack
+        ok, engine, groq_out = groq_daily_pack(label, slot, out_dir=CONTENT, log=log,
+                                               why="the Claude API and the Claude Code login both failed")
+    except Exception as e:   # the fallback must never crash the run (the report still goes out)
+        ok, engine, groq_out = False, "", f"Groq fallback crashed: {e}\n{traceback.format_exc()[-1500:]}"
+        log(groq_out)
+    return ok, engine, out + "\n" + groq_out
 
 
 def port_open(port):
@@ -216,6 +231,8 @@ def report_posts(items):
             lines.append(f"• {when_local(it.get('scheduledFor'))} GMT ({kind}) {headline_of(it)}")
         elif st == "posted":
             lines.append(f"• LIVE ({kind}) {headline_of(it)}  {fb_link(it.get('postId'))}")
+        elif st == "held":
+            lines.append(f"• HELD by the supervisor ({kind}) {headline_of(it)} — {(it.get('heldReason') or '')[:160]}")
         else:
             lines.append(f"• NOT POSTED ({st}) {headline_of(it)}")
     return lines
@@ -331,11 +348,23 @@ def main():
         ok, engine, out = research(label, a.slot)
     if ok:
         notes.append(f"Research: {engine}")
+        if engine.startswith("Groq"):
+            notes.append("Claude was unavailable, so Groq (the backup AI) wrote today's posts from source-checked "
+                         "facts. Its writing is plainer: look them over in Facebook's 2-hour review window.")
+        elif not engine.startswith("resumed"):
+            try:   # Claude is working: it coaches Groq on any posts Groq wrote while it was away
+                from groq_blueprint import coach_from_claude
+                n = coach_from_claude(log=log)
+                if n:
+                    notes.append(f"Claude reviewed the posts Groq wrote while it was away and gave Groq {n} new lesson(s).")
+            except Exception as e:
+                log(f"coach: skipped ({e})")
     else:
         lines = [ln for ln in out.strip().splitlines() if ln.strip() and "Permission allow rule" not in ln]
         problems.append("Research failed — no new pack. " + " | ".join(lines[-4:])[:400])
 
     items = []
+    sup = None
     if ok:
         try:
             cards = json.load(open(os.path.join(CONTENT, f"cards_{label}.json"), encoding="utf-8")).get("cards", [])
@@ -345,7 +374,7 @@ def main():
             notes.append("Cards/videos were already rendered.")
         elif cards:
             code, out = render(label)
-            saved = out.count("  saved ")
+            saved = len(re.findall(r"  saved \S+\.(?:png|mp4|webm) ", out))
             notes.append(f"Rendered {saved} file(s)")
             if code != 0:
                 problems.append("Some cards/videos failed to render: " + " ".join(
@@ -353,6 +382,17 @@ def main():
         else:
             notes.append("No new stories cleared the verification bar.")
         fallback_to_images(label, notes)
+        # The duty editor checks every post before anything is scheduled: real photo, files, sound,
+        # complete text, card and caption agree, no repeats — then Claude looks at each card. What it
+        # can't repair is held (status "held"), and publish.py only posts "pending" items.
+        if queue_items(label):
+            try:
+                import supervisor
+                sup = supervisor.review(label, log=log)
+                log("\n".join(supervisor.summary_lines(sup)))
+            except Exception as e:
+                problems.append(f"Supervisor crashed ({e}) — the posts were NOT checked; look at them before they go live.")
+                log(traceback.format_exc())
         if queue_items(label) and not a.no_publish:
             code, out = run([PY, os.path.join(ROOT, "scripts", "publish.py"), "--date", label, "--all",
                              "--schedule", "+2h", "--stagger", "45m"], timeout=1200)
@@ -380,20 +420,28 @@ def main():
 
     # The slot counts as done once its stories exist and posting was attempted — a later retry or
     # catch-up then won't research or post again. A failed research leaves it open for a retry.
-    return finish(a, label, items, problems, notes, dd, mark_done=ok)
+    return finish(a, label, items, problems, notes, dd, mark_done=ok, sup=sup)
 
 
-def finish(a, label, items, problems, notes, dd, mark_done):
+def finish(a, label, items, problems, notes, dd, mark_done, sup=None):
     """Send the report, record the slot as done (when it is), release the lock, let the PC sleep."""
     try:
         posts = report_posts(items)
         queued = sum(1 for i in items if i.get("status") in ("scheduled", "posted") and i.get("platform") == "facebook")
-        title = f"GreaterNews {a.slot} run — " + ("⚠️ needs attention" if problems else f"✅ {queued} post(s) queued")
+        held = sum(1 for i in items if i.get("status") == "held" and i.get("platform") == "facebook")
+        title = f"GreaterNews {a.slot} run — " + ("⚠️ needs attention" if problems else f"✅ {queued} post(s) queued") \
+            + (f" · {held} held by the supervisor" if held else "")
         body = []
         if posts:
             body.append("Facebook (goes live at these times — edit or delete in Meta Business Suite before then):")
             body += posts
             body.append("Scheduled posts: https://business.facebook.com/latest/posts/scheduled_posts")
+        if sup:
+            import supervisor
+            body.append("")
+            body += supervisor.summary_lines(sup, include_held=False)
+            if held:
+                body.append("Held posts were NOT scheduled. To post one anyway, fix it in the studio and post it by hand.")
         if dd and dd.get("ok"):
             body.append("")
             body.append(f"Deep Dive: {dd.get('title')} ({dd.get('duration', 0):.0f}s) — "

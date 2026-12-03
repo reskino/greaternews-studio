@@ -696,7 +696,33 @@ export async function loadImageWithProxyFallback(url: string) {
 // photo of the entity), then Commons keyword matches. Returns the loaded image plus the
 // attribution line that must appear on the card.
 // Freely-licensed tier (Wikipedia lead image, Commons, Openverse). Safe to reuse, credit stamped.
-async function bestLicensedPhoto(query: string): Promise<{ image: HTMLImageElement; credit: string } | null> {
+// A short, clean author for the credit line. Commons sometimes repeats the field ("Unknown authorUnknown
+// author") or has no real name; those are credited to Wikimedia Commons.
+export function cleanAuthor(raw: string): string {
+  let author = (raw ?? '').replace(/\s+/g, ' ').trim();
+  const half = author.length / 2;
+  if (author.length > 1 && author.length % 2 === 0 && author.slice(0, half) === author.slice(half)) {
+    author = author.slice(0, half).trim();
+  }
+  if (!author || /unknown/i.test(author)) return 'Wikimedia Commons';
+  return author.length > 24 ? `${author.slice(0, 23)}…` : author;
+}
+
+// The original address of a loaded photo, unwrapping image proxies (?url=...), so the same picture
+// fetched two ways still counts as the same picture.
+export function photoKey(src: string): string {
+  try {
+    const parsed = new URL(src);
+    const inner = parsed.searchParams.get('url');
+    return (inner ? inner : src).replace(/^https?:\/\//, '').toLowerCase();
+  } catch {
+    return src.toLowerCase();
+  }
+}
+
+type PhotoPick = { image: HTMLImageElement; credit: string; url: string };
+
+async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<PhotoPick | null> {
   // No human reviews these before they're scheduled, so be strict: only the lead image of the
   // article the query names, then keyword matches that are demonstrably OF the query.
   const [wiki, commons, openverse] = await Promise.allSettled([
@@ -706,12 +732,11 @@ async function bestLicensedPhoto(query: string): Promise<{ image: HTMLImageEleme
   ]);
   const ok = (result: PromiseSettledResult<ImageResult[]>) => (result.status === 'fulfilled' ? result.value : []);
   const keyword = [...ok(commons), ...ok(openverse)].filter((result) => titleMatchesQuery(result.title, query));
-  const licensed = dedupeResults([...ok(wiki), ...keyword]);
+  const licensed = dedupeResults([...ok(wiki), ...keyword]).filter((result) => !exclude?.has(photoKey(result.fullUrl)));
   for (const candidate of licensed.slice(0, 5)) {
     try {
       const image = await loadImageWithProxyFallback(candidate.fullUrl);
-      const author = candidate.author.length > 24 ? `${candidate.author.slice(0, 23)}…` : candidate.author;
-      return { image, credit: `Photo: ${author} (${candidate.license})` };
+      return { image, credit: `Photo: ${cleanAuthor(candidate.author)} (${candidate.license})`, url: candidate.fullUrl };
     } catch {
       // Try the next candidate.
     }
@@ -720,13 +745,15 @@ async function bestLicensedPhoto(query: string): Promise<{ image: HTMLImageEleme
 }
 
 // Broad web tier (Serper / Google Images) — far better relevance, but rights aren't guaranteed.
-async function bestWebPhoto(query: string): Promise<{ image: HTMLImageElement; credit: string } | null> {
+async function bestWebPhoto(query: string, exclude?: Set<string>): Promise<PhotoPick | null> {
   try {
-    const broad = dedupeResults(await searchSerperImages(query)).filter((result) => !LOOKALIKE_MARKERS.test(result.title));
+    const broad = dedupeResults(await searchSerperImages(query)).filter(
+      (result) => !LOOKALIKE_MARKERS.test(result.title) && !exclude?.has(photoKey(result.fullUrl)),
+    );
     for (const candidate of broad.slice(0, 5)) {
       try {
         const image = await loadImageWithProxyFallback(candidate.fullUrl);
-        return { image, credit: `Photo: via ${candidate.author || 'web'}` };
+        return { image, credit: `Photo: via ${candidate.author || 'web'}`, url: candidate.fullUrl };
       } catch {
         // Try the next candidate.
       }
@@ -740,9 +767,10 @@ async function bestWebPhoto(query: string): Promise<{ image: HTMLImageElement; c
 // Best photo for a query. Default prefers licensed sources then web (safest — used for auto-posting
 // in the pipeline). `broadFirst` prefers Google Images relevance then licensed — for the studio,
 // where a human reviews and swaps before exporting.
-export async function findBestPhoto(query: string, opts: { broadFirst?: boolean } = {}): Promise<{ image: HTMLImageElement; credit: string } | null> {
+// `exclude` holds photoKey()s already used (e.g. by earlier beats of the same video) to skip.
+export async function findBestPhoto(query: string, opts: { broadFirst?: boolean; exclude?: Set<string> } = {}): Promise<PhotoPick | null> {
   if (opts.broadFirst) {
-    return (await bestWebPhoto(query)) ?? (await bestLicensedPhoto(query));
+    return (await bestWebPhoto(query, opts.exclude)) ?? (await bestLicensedPhoto(query, opts.exclude));
   }
-  return (await bestLicensedPhoto(query)) ?? (await bestWebPhoto(query));
+  return (await bestLicensedPhoto(query, opts.exclude)) ?? (await bestWebPhoto(query, opts.exclude));
 }

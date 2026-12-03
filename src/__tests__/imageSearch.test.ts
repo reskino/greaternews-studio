@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { dedupeResults, extractEntities, searchWikipediaImages, titleMatchesQuery } from '../imageSearch';
+import { cleanAuthor, dedupeResults, extractEntities, searchWikipediaImages, titleMatchesQuery } from '../imageSearch';
 import type { ImageResult } from '../imageSearch';
 
 // The real 2026-11-25 API responses for "Pete Edochie", trimmed. Pages are keyed by id, so
@@ -119,5 +119,19 @@ describe('dedupeResults', () => {
     });
     const deduped = dedupeResults([make('a', 'https://x/1.jpg'), make('b', 'https://x/1.jpg'), make('c', 'https://x/2.jpg')]);
     expect(deduped.map((result) => result.id)).toEqual(['a', 'c']);
+  });
+});
+
+describe('cleanAuthor', () => {
+  it('collapses a repeated Commons author field and credits unknown authors to Commons', () => {
+    expect(cleanAuthor('Unknown authorUnknown author')).toBe('Wikimedia Commons');
+    expect(cleanAuthor('Unknown')).toBe('Wikimedia Commons');
+    expect(cleanAuthor('')).toBe('Wikimedia Commons');
+    expect(cleanAuthor('AcephotoAcephoto')).toBe('Acephoto');
+  });
+
+  it('keeps real names and shortens long ones', () => {
+    expect(cleanAuthor('Amuzujoe')).toBe('Amuzujoe');
+    expect(cleanAuthor('A very long photographer credit line here')).toBe('A very long photographe…');
   });
 });

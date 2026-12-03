@@ -3,12 +3,15 @@
 Starts a local file receiver, serves the built app, drives it in headless Edge,
 and collects the rendered assets into content/<date>/assets/.
 
-Usage: python scripts/render_assets.py [YYYY-MM-DD]
+Usage: python scripts/render_assets.py [YYYY-MM-DD] [--only slug1,slug2]
+  --only   re-render just these cards (the supervisor's repair pass); other assets are left alone.
 """
 
 import glob
+import html
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -56,7 +59,16 @@ RECEIVER_PORT = 5198
 APP_PORT = 4179
 TIMEOUT_SECONDS = 1500  # photo fetching + multiple videos can push past 10 minutes
 
-run_date = sys.argv[1] if len(sys.argv) > 1 else date.today().isoformat()
+_args = [a for a in sys.argv[1:] if not a.startswith("--")]
+run_date = _args[0] if _args else date.today().isoformat()
+ONLY = set()
+for _i, _a in enumerate(sys.argv):
+    if _a.startswith("--only"):
+        _v = _a.split("=", 1)[1] if "=" in _a else (sys.argv[_i + 1] if _i + 1 < len(sys.argv) else "")
+        ONLY |= {x.strip() for x in _v.split(",") if x.strip()}
+if ONLY and _args and _args[0] in ONLY:   # "--only slug" consumed as the date by the filter above
+    _args = _args[1:]
+    run_date = _args[0] if _args else date.today().isoformat()
 content_dir = os.path.join(ROOT, "content")
 spec_path = os.path.join(content_dir, f"cards_{run_date}.json")
 out_dir = os.path.join(content_dir, run_date, "assets")
@@ -68,6 +80,39 @@ if not os.path.exists(spec_path):
 os.makedirs(out_dir, exist_ok=True)
 done_event = threading.Event()
 results = {"rendered": 0, "failed": 0}
+
+# Article photos are fetched HERE, server-side, not through a public CORS proxy from the page: the
+# proxy (allorigins) timed out often and three cards went out with no photo in a week (Nov 29-Dec 2).
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+META_TAG = re.compile(r"<meta\b[^>]*>", re.I)
+META_ATTR = re.compile(r"""([a-zA-Z:_-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""")
+
+
+def fetch_url(url, limit, timeout=15, referer=None):
+    if not re.match(r"^https?://", url or ""):
+        raise ValueError("not an http(s) url")
+    headers = {"User-Agent": BROWSER_UA, "Accept": "*/*", "Accept-Language": "en-GB,en;q=0.9"}
+    if referer:
+        headers["Referer"] = referer
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+        return r.read(limit + 1), r.headers.get("Content-Type", ""), r.geturl()
+
+
+def article_image(url):
+    """The article's lead picture (og:image / twitter:image), absolute, or None."""
+    body, _ctype, final = fetch_url(url, 1_500_000, timeout=15)
+    page = body.decode("utf-8", "replace")
+    found = {}
+    for tag in META_TAG.findall(page):
+        attrs = {k.lower(): html.unescape(v.strip("\"'")) for k, v in META_ATTR.findall(tag)}
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        if key in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src") and attrs.get("content"):
+            found.setdefault(key, attrs["content"])
+    for key in ("og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"):
+        if found.get(key):
+            return urllib.parse.urljoin(final, found[key])
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -85,6 +130,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/cards.json":
             body = open(spec_path, "rb").read()
+            if ONLY:   # repair pass: just the cards the supervisor sent back
+                spec = json.loads(body)
+                spec["cards"] = [c for c in spec.get("cards", []) if c.get("slug") in ONLY]
+                body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self._cors()
             self.send_header("Content-Type", "application/json")
@@ -107,6 +156,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(404)
                 self._cors()
                 self.end_headers()
+        elif parsed.path in ("/og", "/img"):
+            target = (urllib.parse.parse_qs(parsed.query).get("url") or [""])[0]
+            try:
+                if parsed.path == "/og":
+                    data = json.dumps({"image": article_image(target)}).encode()
+                    ctype = "application/json"
+                else:
+                    host = urllib.parse.urlparse(target)
+                    data, ctype, _ = fetch_url(target, 20_000_000, timeout=20, referer=f"{host.scheme}://{host.netloc}/")
+                    if len(data) > 20_000_000 or not ctype.lower().startswith("image/"):
+                        raise ValueError(f"not an image ({ctype or 'no type'})")
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as exc:
+                self.send_response(502)
+                self._cors()
+                self.end_headers()
+                self.wfile.write(str(exc)[:200].encode("utf-8", "replace"))
         elif parsed.path == "/done":
             params = urllib.parse.parse_qs(parsed.query)
             results["rendered"] = int(params.get("rendered", ["0"])[0])

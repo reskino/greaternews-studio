@@ -107,6 +107,17 @@ def run(publish=True, log=print):
     if not publish:
         return {**result, "ok": True}
     _run([PY, os.path.join(ROOT, "scripts", "deep_dive_publish.py"), SPEC], timeout=120)
+    # The duty editor (scripts/supervisor.py) looks at the cover, the frames and the caption first.
+    try:
+        import supervisor
+        held, warns, engine = supervisor.review_deep_dive(slug, log=log)
+        result["review"] = engine
+        if warns:
+            result["notes"] = warns
+        if held:
+            return {**result, "ok": False, "error": "held by the supervisor (" + "; ".join(held)[:300] + ") — NOT posted; open the Studio to fix"}
+    except Exception as e:
+        log(f"deep dive: supervisor check crashed ({e}) — posting with the build gate only")
     code, out = _run([PY, os.path.join(ROOT, "scripts", "publish.py"), "--date", f"deepdive_{slug}", "--all",
                       "--schedule", "+150m"], timeout=1200)
     try:

@@ -36,8 +36,15 @@ def api_key():
 _client = None
 
 
+def claude_off():
+    """GN_NO_CLAUDE=1 makes every Claude path fail at once, so the Groq fallbacks can be tested for real."""
+    return os.environ.get("GN_NO_CLAUDE", "").strip() not in ("", "0")
+
+
 def client():
     global _client
+    if claude_off():
+        raise ClaudeUnavailable("Claude switched off for this run (GN_NO_CLAUDE=1)")
     key = api_key()
     if not key:
         return None
@@ -159,6 +166,8 @@ def run_claude_cli(prompt, *, check, allowed_tools="Read,Write,WebSearch,WebFetc
     claude_research() above; this only runs when that fails.
     `check()` must return True when the expected output files exist. Returns (ok, engine_label, log)."""
     import subprocess
+    if claude_off():
+        return False, "", "[Claude Code login] switched off for this run (GN_NO_CLAUDE=1)\n"
     base_env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
     attempts = [("Claude Code login (fallback)", base_env, [])]
     flags = ["--output-format", "text", "--allowedTools", allowed_tools]

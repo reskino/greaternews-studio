@@ -4,7 +4,7 @@
 import type { CardFormat, CardOptions, CardTemplate, ChipLabel } from './cardEngine';
 import { drawCard, formatSizes } from './cardEngine';
 import { fetchArticleImage } from './article';
-import { findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery } from './imageSearch';
+import { extractEntities, findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey } from './imageSearch';
 import { exportCardVideo, videoExportSupported } from './videoExport';
 import type { VideoSound } from './videoExport';
 import { findBestClip } from './newsClips';
@@ -32,6 +32,9 @@ type CardSpec = {
   photoUrl?: string | null;
   articleUrl?: string | null;
   photoQuery?: string | null;
+  // More photo subjects to try, in order, when photoUrl / articleUrl / photoQuery all fail — written
+  // by the supervisor's repair pass (scripts/supervisor.py) before it re-renders a photo-less card.
+  photoFallbacks?: string[];
   formats?: CardFormat[];
   video?: boolean;
   scenes?: string[];
@@ -81,6 +84,41 @@ function canvasToBlob(canvas: HTMLCanvasElement) {
   return new Promise<Blob | null>((resolve) => canvas.toBlob((blob) => resolve(blob), 'image/png'));
 }
 
+// Article photos through the local render server (scripts/render_assets.py fetches the page and the
+// image itself) — the public CORS proxy alone timed out so often that three cards in one week went
+// out with no photo. The proxy path stays as the second try.
+async function articleImageUrl(url: string): Promise<string | null> {
+  try {
+    const response = await fetch(`${SERVER}/og?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(25_000) });
+    if (response.ok) {
+      const found = (await response.json()) as { image?: string | null };
+      if (found.image) return found.image;
+    }
+  } catch {
+    // fall through to the proxy
+  }
+  return fetchArticleImage(url).catch(() => null);
+}
+
+async function loadRemoteImage(url: string) {
+  try {
+    return await loadImage(`${SERVER}/img?url=${encodeURIComponent(url)}`, true, 30_000);
+  } catch {
+    return loadImageWithProxyFallback(url);
+  }
+}
+
+// What the renderer did for each card — read by the supervisor (scripts/supervisor.py) before
+// anything is scheduled: where the photo came from (or that there is none), each beat's media.
+type PhotoSource = 'photoUrl' | 'justice' | 'article' | 'search' | 'fallback' | 'none';
+type RenderReport = {
+  slug: string;
+  photo: { source: PhotoSource; query?: string; credit: string; url?: string };
+  beats: Array<{ query: string; kind: 'clip' | 'photo' | 'none'; credit?: string; url?: string; repeat?: boolean }>;
+  files: string[];
+  errors: string[];
+};
+
 // One stuck video (headless MediaRecorder can wedge) must never block the rest of the batch.
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -118,10 +156,12 @@ async function run() {
     for (const card of spec.cards) {
       let photo: HTMLImageElement | null = null;
       let photoCredit = '';
+      const report: RenderReport = { slug: card.slug, photo: { source: 'none', credit: '' }, beats: [], files: [], errors: [] };
 
       if (card.photoUrl) {
         try {
-          photo = await loadImageWithProxyFallback(card.photoUrl);
+          photo = await loadRemoteImage(card.photoUrl);
+          report.photo = { source: 'photoUrl', credit: '', url: card.photoUrl };
         } catch {
           log(`${card.slug}: photo failed to load, rendering without it`, 'err');
         }
@@ -131,10 +171,11 @@ async function run() {
       // the people involved — overrides articleUrl/photoQuery unless an explicit photoUrl was given.
       const justiceQuery = neutralJusticeQuery(card.headline ?? '');
       if (!photo && justiceQuery) {
-        const best = await findBestPhoto(justiceQuery).catch(() => null);
+        const best = await withTimeout(findBestPhoto(justiceQuery), 45_000).catch(() => null);
         if (best) {
           photo = best.image;
           photoCredit = best.credit;
+          report.photo = { source: 'justice', query: justiceQuery, credit: best.credit, url: best.url };
           log(`${card.slug}: sensitive story — neutral justice image (${best.credit})`, 'ok');
         }
       }
@@ -142,11 +183,12 @@ async function run() {
       // Source-article image (outlet's own photo, credited to the outlet).
       if (!photo && card.articleUrl) {
         try {
-          const ogImage = await fetchArticleImage(card.articleUrl);
+          const ogImage = await articleImageUrl(card.articleUrl);
           if (ogImage) {
-            photo = await loadImageWithProxyFallback(ogImage);
+            photo = await loadRemoteImage(ogImage);
             const host = new URL(card.articleUrl).hostname.replace(/^www\./, '');
             photoCredit = `Photo: via ${host}`;
+            report.photo = { source: 'article', credit: photoCredit, url: ogImage };
             log(`${card.slug}: source image from ${host}`, 'ok');
           } else {
             log(`${card.slug}: article has no preview image — trying photoQuery`);
@@ -156,15 +198,43 @@ async function run() {
         }
       }
 
-      // Licensed auto-photo fallback: Wikipedia/Commons only, credit stamped on the card.
+      // Licensed auto-photo fallback: Wikipedia/Commons first, credit stamped on the card.
       if (!photo && card.photoQuery) {
-        const best = await findBestPhoto(card.photoQuery).catch(() => null);
+        const best = await withTimeout(findBestPhoto(card.photoQuery), 45_000).catch(() => null);
         if (best) {
           photo = best.image;
           photoCredit = best.credit;
+          report.photo = { source: 'search', query: card.photoQuery, credit: best.credit, url: best.url };
           log(`${card.slug}: photo via "${card.photoQuery}" — ${best.credit}`, 'ok');
         } else {
-          log(`${card.slug}: no licensed photo found for "${card.photoQuery}" — placeholder used`, 'err');
+          log(`${card.slug}: no licensed photo found for "${card.photoQuery}" — trying other subjects`, 'err');
+        }
+      }
+
+      // Never settle for the placeholder while there are other subjects to try: the supervisor's
+      // photoFallbacks first, then the names in the headline. A card deliberately left without a
+      // photo subject (photoQuery null = sensitive story) only uses the supervisor's safe fallbacks.
+      if (!photo) {
+        const tried = new Set([card.photoQuery ?? '', justiceQuery ?? ''].map((q) => q.toLowerCase()).filter(Boolean));
+        const fromHeadline = card.photoQuery && !justiceQuery ? extractEntities(card.headline ?? '') : [];
+        const extra = [...(card.photoFallbacks ?? []), ...fromHeadline].filter((q) => {
+          const key = q.trim().toLowerCase();
+          if (!key || tried.has(key)) return false;
+          tried.add(key);
+          return true;
+        });
+        for (const query of extra.slice(0, 5)) {
+          const best = await withTimeout(findBestPhoto(query), 45_000).catch(() => null);
+          if (best) {
+            photo = best.image;
+            photoCredit = best.credit;
+            report.photo = { source: 'fallback', query, credit: best.credit, url: best.url };
+            log(`${card.slug}: photo via fallback "${query}" — ${best.credit}`, 'ok');
+            break;
+          }
+        }
+        if (!photo) {
+          log(`${card.slug}: NO PHOTO — placeholder used (the supervisor will hold or repair this card)`, 'err');
         }
       }
 
@@ -198,9 +268,11 @@ async function run() {
           }
           await upload(`${card.slug}_${formatSizes[format].suffix}.png`, blob);
           rendered += 1;
+          report.files.push(`${card.slug}_${formatSizes[format].suffix}.png`);
           log(`✓ ${card.slug}_${formatSizes[format].suffix}.png`, 'ok');
         } catch (error) {
           failed += 1;
+          report.errors.push(`${format}: ${String(error)}`);
           log(`✗ ${card.slug} ${format}: ${String(error)}`, 'err');
         }
       }
@@ -229,6 +301,36 @@ async function run() {
               return best?.image ?? null;
             }),
           );
+          // No picture twice in one video (the 2 Dec rate-cut video showed "Bank of Ghana" and "cedi"
+          // photos twice each): a beat whose photo is already on screen elsewhere — the card's own
+          // photo included — looks again for a different one of the same subject.
+          const seen = new Set<string>(photo ? [photoKey(photo.src)] : []);
+          for (let index = 0; index < beatPhotos.length; index += 1) {
+            const media = beatPhotos[index];
+            const query = card.photoQueries[index] ?? '';
+            if (isBeatClip(media)) {
+              report.beats.push({ query, kind: 'clip', credit: media.label });
+              continue;
+            }
+            if (!media) {
+              report.beats.push({ query, kind: 'none' });
+              continue;
+            }
+            let image = media;
+            let repeat = false;
+            if (seen.has(photoKey(image.src))) {
+              const other = query ? await withTimeout(findBestPhoto(query, { exclude: seen }), 30_000).catch(() => null) : null;
+              if (other) {
+                image = other.image;
+                beatPhotos[index] = image;
+                log(`${card.slug}: beat ${index + 1} photo was a repeat — swapped for ${other.credit}`, 'ok');
+              } else {
+                repeat = true;
+              }
+            }
+            seen.add(photoKey(image.src));
+            report.beats.push({ query, kind: 'photo', url: image.src, repeat });
+          }
         }
         const hasClips = beatPhotos.some(isBeatClip);
         log(`${card.slug}: beat media ready (${beatPhotos.filter(isBeatClip).length} clip(s), ${beatPhotos.filter((m) => m && !isBeatClip(m)).length} photo(s)) — exporting video…`);
@@ -245,11 +347,19 @@ async function run() {
           log(`${card.slug}: video encoded in ${Math.round((performance.now() - videoStarted) / 1000)}s`);
           await upload(`${card.slug}_9x16.${extension}`, blob);
           rendered += 1;
+          report.files.push(`${card.slug}_9x16.${extension}`);
           log(`✓ ${card.slug}_9x16.${extension} (${Math.round(blob.size / 1024)} KB)`, 'ok');
         } catch (error) {
           failed += 1;
+          report.errors.push(`video: ${String(error)}`);
           log(`✗ ${card.slug} video: ${String(error)}`, 'err');
         }
+      }
+
+      try {
+        await upload(`${card.slug}.render.json`, new Blob([JSON.stringify(report, null, 1)], { type: 'application/json' }));
+      } catch {
+        // The supervisor still inspects the image itself when the report is missing.
       }
     }
   } catch (error) {

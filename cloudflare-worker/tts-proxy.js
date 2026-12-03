@@ -10,7 +10,7 @@
 //     GROQ_API_KEY      (Secret)  your Groq key (gsk_...) — free Groq voice + the beats backup
 //     GROQ_TTS_MODEL    (Text)    canopylabs/orpheus-v1-english   (optional; this is the default)
 //     GROQ_TTS_VOICE    (Text)    diana   (optional; one of: autumn diana hannah austin daniel troy)
-//     GROQ_LLM_MODEL    (Text)    llama-3.3-70b-versatile         (optional; this is the default)
+//     GROQ_LLM_MODEL    (Text)    openai/gpt-oss-120b             (optional; tried first, then GROQ_LLM_MODELS)
 //     ALLOWED_ORIGIN    (Text)    https://reskino.github.io
 //   NOTE: the Groq voice (Orpheus) needs a one-time terms acceptance by the org admin at
 //   https://console.groq.com/playground?model=canopylabs/orpheus-v1-english before it will work.
@@ -98,26 +98,37 @@ async function claudeBeats(env, userMessage) {
     return normalizeScenes(JSON.parse(text).scenes);
 }
 
+// Groq retires models (llama-3.3-70b-versatile, the old default, is gone), so try a short list in order.
+const GROQ_LLM_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+
 // Draft via Groq (JSON mode). Throws on failure.
 async function groqBeats(env, userMessage) {
-    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${env.GROQ_API_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            model: env.GROQ_LLM_MODEL || 'llama-3.3-70b-versatile',
-            temperature: 0.4,
-            max_tokens: 900,
-            response_format: { type: 'json_object' },
-            messages: [{ role: 'system', content: GROQ_BEATS_SYSTEM }, { role: 'user', content: userMessage }],
-        }),
-    });
-    if (!response.ok) {
-        throw new Error(`groq ${response.status}`);
+    const models = [env.GROQ_LLM_MODEL, ...GROQ_LLM_MODELS].filter((m, i, all) => m && all.indexOf(m) === i);
+    let lastError = 'no model';
+    for (const model of models) {
+        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${env.GROQ_API_KEY}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model,
+                temperature: 0.4,
+                max_tokens: 2500, // the gpt-oss models reason first; 900 left no room for the answer
+                ...(model.startsWith('openai/gpt-oss') ? { reasoning_effort: 'low' } : {}),
+                response_format: { type: 'json_object' },
+                messages: [{ role: 'system', content: GROQ_BEATS_SYSTEM }, { role: 'user', content: userMessage }],
+            }),
+        });
+        if (!response.ok) {
+            lastError = `groq ${model} ${response.status}`;
+            if (response.status === 404 || response.status === 400) continue; // retired or unsupported: next model
+            throw new Error(lastError);
+        }
+        const data = await response.json();
+        const first = (data.choices || [])[0] || {};
+        const content = (first.message || {}).content || '{}';
+        return normalizeScenes(JSON.parse(content).scenes);
     }
-    const data = await response.json();
-    const first = (data.choices || [])[0] || {};
-    const content = (first.message || {}).content || '{}';
-    return normalizeScenes(JSON.parse(content).scenes);
+    throw new Error(lastError);
 }
 
 export default {

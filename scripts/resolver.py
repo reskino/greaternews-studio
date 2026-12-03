@@ -28,6 +28,7 @@ import requests
 from claude_client import MODEL, claude_json  # Claude first (Opus 5.5, official SDK); Groq is the fallback
 from claude_client import api_key as claude_api_key
 from claude_client import ClaudeUnavailable, claude_research
+from groq_client import GroqUnavailable, groq_json, groq_research  # the fallback provider
 
 # Windows consoles default to cp1252, which can't print some characters.
 if hasattr(sys.stdout, "reconfigure"):
@@ -43,7 +44,6 @@ DEFAULT_GOOGLE_VOICE = "en-GB-Neural2-B"
 DEFAULT_ELEVEN_VOICE = "cjVigY5qzO86Huf0OWal"  # ElevenLabs "Eric" — premade, usable on the free tier
 DEFAULT_GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english"  # Groq Orpheus TTS (needs one-time terms acceptance)
 DEFAULT_GROQ_TTS_VOICE = "diana"  # valid Orpheus voices: autumn diana hannah austin daniel troy
-DEFAULT_GROQ_LLM_MODEL = "llama-3.3-70b-versatile"
 
 # System prompt for drafting the video script: a short on-screen caption + a fuller spoken sentence
 # + a photo subject, per beat.
@@ -168,8 +168,13 @@ def load_api_key():
 
 
 def resolve(query, context, api_key=None):
+    """Photo-search plan: Claude first, Groq (same prompt and schema) if Claude fails."""
     user = f"Query: {query}\nStory context: {context}" if context else f"Query: {query}"
-    return claude_json(SYSTEM_PROMPT, user, SCHEMA, max_tokens=4000, effort="low", timeout=30)
+    try:
+        return claude_json(SYSTEM_PROMPT, user, SCHEMA, max_tokens=4000, effort="low", timeout=30)
+    except ClaudeUnavailable as error:
+        print(f"  resolve: claude unavailable ({str(error)[:60]}); trying groq")
+        return groq_json(SYSTEM_PROMPT, user, SCHEMA, max_tokens=1500, patience=60)
 
 
 def load_secrets_dict():
@@ -311,28 +316,11 @@ def claude_beats(api_key, headline, subline, details, source):
 
 
 def groq_beats(headline, subline, details, source):
-    secrets = load_secrets_dict()
-    conf = secrets.get("groq", {})
-    key = conf.get("api_key") or os.environ.get("GROQ_API_KEY")
-    if not key:
-        raise ValueError("no groq.api_key in secrets.json")
-    response = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json={
-            "model": conf.get("llm_model") or DEFAULT_GROQ_LLM_MODEL,
-            "temperature": 0.4,
-            "max_tokens": 900,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": BEATS_SYSTEM_PROMPT},
-                {"role": "user", "content": beats_user_message(headline, subline, details, source)},
-            ],
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    return clean_scenes(json.loads(response.json()["choices"][0]["message"]["content"]).get("scenes", []))
+    """Same prompt and shape as claude_beats, on Groq (groq_client picks a model the account can use now;
+    the old fixed default, llama-3.3-70b-versatile, was retired and silently broke this fallback)."""
+    data = groq_json(BEATS_SYSTEM_PROMPT, beats_user_message(headline, subline, details, source),
+                     BEATS_JSON_SCHEMA, max_tokens=2500, temperature=0.4, patience=120)
+    return clean_scenes(data.get("scenes", []))
 
 
 # Draft the beats: Claude first (best writing), Groq as backup. Returns (scenes, error).
@@ -407,8 +395,16 @@ class Handler(BaseHTTPRequestHandler):
             print(f"  draft: {len(text)} chars ({usage})", flush=True)
             self._send(200, {"text": text, "engine": f"Claude {MODEL}", "usage": usage})
         except ClaudeUnavailable as error:
-            print(f"  draft failed: {error}", flush=True)
-            self._send(502, {"error": str(error)[:300]})
+            print(f"  draft: claude failed ({error}); trying groq", flush=True)
+            try:   # the same brief, on Groq's web-searching model (its free tier fits ~8k tokens a request)
+                text, model = groq_research(
+                    "You are the GreaterNews content engine. Use web search to verify before writing; never "
+                    "invent facts, quotes, numbers or URLs.\n\n" + brief[:10000], max_tokens=4500, patience=300)
+                print(f"  draft (groq {model}): {len(text)} chars", flush=True)
+                self._send(200, {"text": text, "engine": f"Groq {model} (Claude unavailable)", "usage": ""})
+            except GroqUnavailable as groq_error:
+                print(f"  draft failed on groq too: {groq_error}", flush=True)
+                self._send(502, {"error": f"Claude: {str(error)[:150]} | Groq: {str(groq_error)[:150]}"})
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -469,13 +465,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "missing q"})
             return
 
-        api_key = load_api_key()
-        if not api_key:
-            self._send(503, {"error": "no ANTHROPIC_API_KEY in secrets.json or environment"})
-            return
-
         try:
-            plan = resolve(query, context, api_key)
+            plan = resolve(query, context)
             print(f"  resolved '{query}' -> {plan.get('interpretation', '')[:70]}")
             self._send(200, plan)
         except Exception as error:
