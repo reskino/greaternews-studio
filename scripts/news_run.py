@@ -423,6 +423,46 @@ def main():
     return finish(a, label, items, problems, notes, dd, mark_done=ok, sup=sup)
 
 
+def _pack_stories(label):
+    """Each story of the day's pack: its Facebook text (### A) and WhatsApp text (### D)."""
+    text = _read(os.path.join(CONTENT, f"greaternews_{label}.md"))
+    stories = []
+    heads = list(re.finditer(r"^## STORY \d+.*$", text, re.M))
+    for i, h in enumerate(heads):
+        body = text[h.end(): heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        parts = re.split(r"^### ([A-F])\.[^\n]*\n", body, flags=re.M)
+        sections = {k: v.strip() for k, v in zip(parts[1::2], parts[2::2])}
+        clean = lambda s: re.sub(r"\n-{3,}\s*$", "", s or "").strip()
+        stories.append({"facebook": clean(sections.get("A")), "whatsapp": clean(sections.get("D"))})
+    return stories
+
+
+def whatsapp_texts(label, items):
+    """WhatsApp-ready text for every story that was scheduled (not held), with the page link added,
+    so the editor can copy each one from Telegram into WhatsApp Status or groups."""
+    import supervisor
+    try:
+        page_id = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))["facebook"]["page_id"]
+        page_link = f"https://www.facebook.com/{page_id}"
+    except (OSError, ValueError, KeyError):
+        page_link = ""
+    stories = _pack_stories(label)
+    out = []
+    for item in items:
+        if item.get("platform") != "facebook" or item.get("status") not in ("scheduled", "posted"):
+            continue
+        fb = supervisor.tokens(item.get("text", ""))
+        best = max(stories, key=lambda s: supervisor.jaccard(fb, supervisor.tokens(s["facebook"])), default=None)
+        wa = best["whatsapp"] if best and supervisor.jaccard(fb, supervisor.tokens(best["facebook"])) >= 0.4 else ""
+        if not wa:   # no WhatsApp version in the pack: the Facebook hook + first paragraph
+            paras = [p for p in item.get("text", "").split("\n\n") if p.strip()]
+            wa = "\n".join(paras[:2]) + "\nFollow GreaterNews for more 📲"
+        if page_link:
+            wa = wa.rstrip() + f"\n👉 {page_link}"
+        out.append(wa)
+    return out
+
+
 def finish(a, label, items, problems, notes, dd, mark_done, sup=None):
     """Send the report, record the slot as done (when it is), release the lock, let the PC sleep."""
     try:
@@ -462,6 +502,16 @@ def finish(a, label, items, problems, notes, dd, mark_done, sup=None):
         log(title + "\n" + text)
         sent = notify(title, text)
         log(f"report sent: {sent}")
+        try:   # one Telegram message per story: long-press, copy, paste into WhatsApp
+            from notify import _secrets as notify_secrets, send_telegram
+            tg = notify_secrets().get("telegram")
+            texts = whatsapp_texts(label, items)
+            for n, wa in enumerate(texts, 1):
+                send_telegram(f"📲 WhatsApp {n}/{len(texts)} — copy and share", wa, tg)
+            if texts:
+                log(f"whatsapp texts sent to Telegram: {len(texts)}")
+        except Exception as e:   # never let this break the run
+            log(f"whatsapp texts: skipped ({e})")
         if mark_done:
             os.makedirs(RUNS, exist_ok=True)
             with open(done_marker(label), "w", encoding="utf-8") as h:

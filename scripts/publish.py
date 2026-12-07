@@ -121,6 +121,66 @@ def resolve_schedule(value):
 
 # ---------- Facebook ----------
 
+# Reels are what Facebook shows to people who don't follow the page yet; an ordinary page video
+# mostly reaches existing followers (2026-12-07: 8 followers, videos at 0-10 views). News clips are
+# 9:16 and under 90s, so they post as Reels; longer videos (Deep Dives) stay ordinary videos.
+REEL_MAX_SECONDS = 89
+RUPLOAD = "https://rupload.facebook.com/video-upload/v21.0"
+
+
+def video_seconds(path):
+    try:
+        import subprocess
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+        return float(out)
+    except (OSError, ValueError):
+        return None
+
+
+def reel_state(video_id, token):
+    """Facebook's own record of the reel: 'published', 'scheduled', 'draft', 'error' or ''."""
+    try:
+        r = requests.get(f"{GRAPH}/{video_id}", params={"fields": "status", "access_token": token}, timeout=30)
+        return (((r.json().get("status") or {}).get("publishing_phase") or {}).get("publish_status") or "").lower()
+    except (requests.RequestException, ValueError):
+        return ""
+
+
+def publish_reel(page_id, token, video_path, description, scheduled_ts=None, state=None):
+    """Reels Publishing API: start a session, upload the file to rupload.facebook.com, finish as
+    PUBLISHED or SCHEDULED (Facebook publishes it at that time, like the 2h review-window posts).
+    Returns the reel's video id. Raises on failure — but only after checking Facebook didn't accept
+    it anyway, so a fallback can never post the story twice."""
+    start = requests.post(f"{GRAPH}/{page_id}/video_reels", data={"upload_phase": "start", "access_token": token}, timeout=60)
+    start.raise_for_status()
+    video_id = start.json()["video_id"]
+    with open(video_path, "rb") as handle:
+        upload = requests.post(f"{RUPLOAD}/{video_id}", data=handle, timeout=600,
+                               headers={"Authorization": f"OAuth {token}", "offset": "0",
+                                        "file_size": str(os.path.getsize(video_path)),
+                                        "Content-Type": "application/octet-stream"})
+    upload.raise_for_status()
+    finish = {"upload_phase": "finish", "video_id": video_id, "description": description, "access_token": token,
+              "video_state": state or ("SCHEDULED" if scheduled_ts else "PUBLISHED")}
+    if scheduled_ts and finish["video_state"] == "SCHEDULED":
+        finish["scheduled_publish_time"] = str(scheduled_ts)
+    try:
+        done = requests.post(f"{GRAPH}/{page_id}/video_reels", data=finish, timeout=180)
+        done.raise_for_status()
+        if done.json().get("success"):
+            return video_id
+        problem = f"finish returned {done.text[:200]}"
+    except requests.RequestException as e:
+        problem = str(e)[:200]
+    for _ in range(6):   # did Facebook take it anyway? (then it must not be posted again)
+        if reel_state(video_id, token) in ("published", "scheduled", "draft"):
+            return video_id
+        time.sleep(10)
+    raise RuntimeError(f"reel {video_id} not published: {problem}")
+
+
 def publish_facebook(item, creds, scheduled_ts=None):
     page_id = creds["page_id"]
     token = creds["page_token"]
@@ -135,6 +195,14 @@ def publish_facebook(item, creds, scheduled_ts=None):
         video_path = os.path.join(ROOT, "content", video)
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"video not found: {video_path}")
+        seconds = video_seconds(video_path)
+        if not item.get("thumb") and not item.get("asVideo") and seconds and 3 <= seconds <= REEL_MAX_SECONDS:
+            try:
+                reel_id = publish_reel(page_id, token, video_path, item["text"], scheduled_ts)
+                item["format"] = "reel"
+                return reel_id
+            except Exception as e:   # the story still goes out, as an ordinary video
+                print(f"  reel failed ({str(e)[:160]}) — posting as an ordinary video instead")
         vdata = {"description": item["text"], "access_token": token}
         if scheduled_ts:
             vdata["published"] = "false"
