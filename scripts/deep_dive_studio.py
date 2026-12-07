@@ -255,6 +255,8 @@ def research_prompt(topic, length="auto"):
         f'{{"slug":"{slug}","captions":"highlight","music":"generated","voice":"groq","groq_voice":"hannah",'
         f'"cover":{{"headline":"6-9 word Title Case card headline","highlight":"2-4 words of it to colour gold",'
         f'"subline":"one short sentence of context, under 16 words",'
+        f'"points":["2 or 3 key facts for the lower half of the cover, each \'[LABEL] short fact\' with a 1-2 word '
+        f'ALL-CAPS label and at most 7 words, e.g. \'[THE TOLL] 122 bodies found so far\'; never repeat the headline"],'
         f'"query":"a concrete image search for the cover photo naming the real subject"}},'
         f'"post":{{"caption":"a punchy 1-2 sentence hook","body":"2-3 lines of the key facts",'
         f'"sources":[{{"name":"Outlet (what it backs)","url":"https://real-url-from-your-research"}}],'
@@ -327,7 +329,8 @@ def run_research(topic, length="auto"):
 DD_SPEC_SCHEMA = {"type": "object", "properties": {
     "slug": {"type": "string"},
     "cover": {"type": "object", "properties": {"headline": {"type": "string"}, "highlight": {"type": "string"},
-                                               "subline": {"type": "string"}, "query": {"type": "string"}}},
+                                               "subline": {"type": "string"}, "query": {"type": "string"},
+                                               "points": {"type": "array", "items": {"type": "string"}}}},
     "post": {"type": "object", "properties": {
         "caption": {"type": "string"}, "body": {"type": "string"},
         "sources": {"type": "array", "items": {"type": "object", "properties": {

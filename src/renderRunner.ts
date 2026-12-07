@@ -2,7 +2,7 @@
 // draws every card in every requested size, records the videos, and POSTs the
 // files back to the server. Driven by scripts/render_assets.py.
 import type { CardFormat, CardOptions, CardTemplate, ChipLabel } from './cardEngine';
-import { drawCard, formatSizes } from './cardEngine';
+import { drawCard, formatSizes, pointsFromScenes } from './cardEngine';
 import { fetchArticleImage } from './article';
 import { extractEntities, findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey } from './imageSearch';
 import { exportCardVideo, videoExportSupported } from './videoExport';
@@ -39,6 +39,8 @@ type CardSpec = {
   video?: boolean;
   scenes?: string[];
   narration?: string[];
+  // 2-3 key points ("[LABEL] short fact") shown under the text where the card would look empty.
+  points?: string[];
   photoQueries?: (string | null)[];
   clips?: boolean; // false = never use news clips for this card's beats (photos only)
   motion?: 'subtle' | 'dynamic' | 'minimal';
@@ -256,6 +258,8 @@ async function run() {
         accent: card.accent ?? '#f3c457',
         dim: card.dim ?? 0.2,
         headlineShift: card.headlineShift ?? 0,
+        // Key points fill the lower card: the card's own, else its video captions.
+        points: card.points?.length ? card.points : pointsFromScenes(card.scenes, card.headline ?? '', card.statValue ?? ''),
       };
 
       for (const format of card.formats ?? ['portrait', 'story']) {

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { CardFormat, CardTemplate, ChipLabel } from './cardEngine';
-import { drawCard, formatSizes, templateMeta } from './cardEngine';
+import { drawCard, formatSizes, pointsFromScenes, templateMeta } from './cardEngine';
 import type { ImageResult, SearchPlan } from './imageSearch';
 import { buildHeuristicPlan, dedupeResults, filterByExcludeTerms, findBestPhoto, findStoryImages, loadImage, loadImageWithProxyFallback, searchCommons, searchGoogleImages, searchOpenverse, searchSerperImages, searchWikipediaImages } from './imageSearch';
 import { resolveQuery } from './aiResolver';
@@ -112,6 +112,8 @@ export default function CardDesigner({
   const [template, setTemplate] = useState<CardTemplate>(initialTemplate);
   const [headline, setHeadline] = useState(() => initialParam('headline', suggestedHeadline));
   const [subline, setSubline] = useState(() => initialParam('subline', ''));
+  // Key points (one per line) for the lower card; empty = taken from the video captions.
+  const [keyPoints, setKeyPoints] = useState(() => initialParam('points', '').replace(/\s*\|\s*/g, '\n'));
   const [highlight, setHighlight] = useState(() => initialParam('highlight', ''));
   const [attribution, setAttribution] = useState(() => initialParam('attribution', ''));
   const [chip, setChip] = useState<ChipLabel>('UPDATE');
@@ -256,9 +258,10 @@ export default function CardDesigner({
         accent,
         dim,
         headlineShift: textShift,
+        points: cardPoints(),
       });
     }
-  }, [accent, attribution, chip, dim, fontsReady, footer, format, handle, headline, highlight, logo, photo, postHandle, postMeta, statValue, subline, template, textShift]);
+  }, [accent, attribution, chip, dim, fontsReady, footer, format, handle, headline, highlight, keyPoints, logo, photo, postHandle, postMeta, statValue, subline, template, textShift, videoBeats]);
 
   function handlePhotoUpload(files: FileList | null) {
     const file = files?.[0];
@@ -436,6 +439,7 @@ export default function CardDesigner({
         accent,
         dim,
         headlineShift: textShift,
+        points: cardPoints(),
       });
       scratch.toBlob((blob) => resolve(blob), 'image/png');
     });
@@ -519,6 +523,12 @@ export default function CardDesigner({
 
   function captionLines() {
     return videoBeats.split('\n').map((line) => line.trim()).filter(Boolean);
+  }
+
+  // The card's key points: the ones typed in, else picked from the video captions.
+  function cardPoints() {
+    const typed = keyPoints.split('\n').map((line) => line.trim()).filter(Boolean);
+    return typed.length ? typed.slice(0, 3) : pointsFromScenes(captionLines(), headline, statValue);
   }
 
   // The search subject for beat i: the drafter's suggestion, else the caption text (label stripped).
@@ -725,7 +735,7 @@ export default function CardDesigner({
     setVideoProgress(0);
     try {
       const { blob, extension } = await exportCardVideo(
-        { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift },
+        { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift, points: cardPoints() },
         { scenes: videoBeats.split('\n').map((beat) => beat.trim()).filter(Boolean), narration: videoNarration.split('\n').map((line) => line.trim()).filter(Boolean), beatPhotos: beatImages, motion: videoMotion, sound: (isTrackId(videoSound) ? 'none' : (videoSound as VideoSound)), musicUrl: isTrackId(videoSound) ? (musicUrlFor(videoSound, musicTracks) ?? undefined) : undefined, voice: videoVoice, voiceName: videoVoice === 'groq' ? groqVoiceName : undefined },
         (progress) => setVideoProgress(progress),
       );
@@ -1230,6 +1240,24 @@ export default function CardDesigner({
               <label className="gn-field">
                 <span className="gn-label">The number (e.g. GH₵ 12.4bn, 23, 87%)</span>
                 <input className="gn-input" value={statValue} onChange={(event) => setStatValue(event.target.value)} placeholder="e.g. 23" />
+              </label>
+            ) : null}
+
+            {template === 'stat' ? (
+              <label className="gn-field">
+                <span className="gn-label">
+                  Subline <span className="gn-hint">(optional — one sentence on what the number means)</span>
+                </span>
+                <input className="gn-input" value={subline} onChange={(event) => setSubline(event.target.value)} placeholder="e.g. Mahama says the World Cup money will back every national team" />
+              </label>
+            ) : null}
+
+            {template === 'headline' || template === 'update' || template === 'stat' ? (
+              <label className="gn-field">
+                <span className="gn-label">
+                  Key points <span className="gn-hint">(optional — 2-3 short facts, one per line, e.g. "[THE FUND] Paid into the Ghana Sports Fund"; shown where the card would look empty; blank = the video captions)</span>
+                </span>
+                <textarea className="gn-input" rows={3} value={keyPoints} onChange={(event) => setKeyPoints(event.target.value)} placeholder={'[THE DECISION] Shared across all national teams\n[THE FUND] Paid into the Ghana Sports Fund'} />
               </label>
             ) : null}
 

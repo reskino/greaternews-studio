@@ -26,6 +26,9 @@ export type CardOptions = {
   // false = leave out the corner badge and the GREATERNEWS strip. Videos carry ONE logo of their
   // own (a fixed top-centre mark, see videoScenes.ts), so the hero card drops its marks there.
   brandMarks?: boolean;
+  // Key points: 2-3 short captions ("[THE FUND] Paid into the Ghana Sports Fund", label optional)
+  // shown under the text only where the lower part of the card would otherwise be empty.
+  points?: string[];
 };
 
 // How much of the card height the manual nudge can add to / remove from the photo zone.
@@ -554,10 +557,169 @@ function drawChip(ctx: CanvasCtx, width: number, y: number, label: ChipLabel) {
   return y + chipHeight;
 }
 
+// ---- key points: the captions that fill an otherwise empty lower card ----------------------------
+
+export type KeyPoint = { label: string; text: string };
+
+const POINT_LABEL = /^\s*\[([^\]]{1,28})\]\s*/;
+
+// "[THE FUND] Paid into the Ghana Sports Fund" -> { label: 'THE FUND', text: 'Paid into…' }. At most 3.
+export function parseKeyPoints(points: string[] | undefined): KeyPoint[] {
+  return (points ?? [])
+    .map((raw) => {
+      const line = String(raw ?? '');
+      const match = POINT_LABEL.exec(line);
+      return { label: match ? match[1].trim().toUpperCase() : '', text: (match ? line.slice(match[0].length) : line).trim() };
+    })
+    .filter((point) => point.text.length > 0)
+    .slice(0, 3);
+}
+
+// Key points from a card's video captions when it has none of its own: up to 3, skipping captions
+// that only repeat the headline or the stat number (the card already shows those).
+export function pointsFromScenes(scenes: string[] | undefined, headline: string, statValue = ''): string[] {
+  const keyWords = (text: string) => new Set((text.toLowerCase().match(/[\p{L}\p{N}¢$%.']+/gu) ?? []).filter((word) => word.length > 3));
+  const head = keyWords(headline);
+  const statNumbers = statValue.match(/\d+(?:[.,]\d+)?/g) ?? [];
+  return (scenes ?? [])
+    .map((scene) => String(scene ?? '').trim())
+    .filter((scene) => {
+      const text = scene.replace(POINT_LABEL, '');
+      if (!text) return false;
+      if (statNumbers.some((number) => text.includes(number))) return false;
+      const words = keyWords(text);
+      const shared = [...words].filter((word) => head.has(word)).length;
+      return words.size === 0 || shared / words.size < 0.6;
+    })
+    .slice(0, 3);
+}
+
+type PointsLayout = {
+  rows: Array<{ label: string; block: BlockLayout }>;
+  labelFont: number;
+  labelWidth: number;
+  gutter: number;
+  pad: number;
+  gap: number;
+  panelWidth: number;
+  height: number;
+};
+
+function lineWidthOf(ctx: CanvasRenderingContext2D, line: HeadlineWord[]) {
+  const space = ctx.measureText(' ').width;
+  return line.reduce((total, word, index) => total + ctx.measureText(word.text).width + (index > 0 ? space : 0), 0);
+}
+
+function measureLabel(ctx: CanvasRenderingContext2D, label: string, fontSize: number) {
+  ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
+  ctx.letterSpacing = `${Math.round(fontSize * 0.12)}px`;
+  const measured = ctx.measureText(label).width;
+  ctx.letterSpacing = '0px';
+  return measured;
+}
+
+// Lays out as many points as fit in `room` (never a partial point). null = none fit.
+function fitKeyPoints(ctx: CanvasRenderingContext2D, width: number, points: string[] | undefined, room: number): PointsLayout | null {
+  const items = parseKeyPoints(points);
+  if (items.length === 0 || room <= 0) {
+    return null;
+  }
+  const textFont = Math.round(width * 0.032);
+  const labelFont = Math.round(width * 0.018);
+  const pad = Math.round(width * 0.026);
+  const gap = Math.round(textFont * 0.6);
+  const gutter = Math.round(width * 0.026);
+  const hasLabels = items.some((item) => item.label);
+  const labelWidth = hasLabels
+    ? Math.min(width * 0.28, Math.max(...items.map((item) => measureLabel(ctx, item.label || '•', labelFont))))
+    : Math.round(textFont * 0.4);
+  const textMax = width * 0.86 - pad * 2 - labelWidth - gutter;
+
+  const rows: PointsLayout['rows'] = [];
+  let used = pad * 2;
+  for (const item of items) {
+    const block = ellipsizeBlock(
+      fitBlock(ctx, splitHeadlineWords(item.text, ''), {
+        maxWidth: textMax,
+        baseFontSize: textFont,
+        minFontSize: Math.round(width * 0.026),
+        maxLines: 2,
+        maxHeight: textFont * 1.3 * 2,
+        weight: 600,
+        lineHeightFactor: 1.3,
+      }),
+      2,
+    );
+    const need = block.height + (rows.length > 0 ? gap : 0);
+    if (used + need > room) {
+      break;
+    }
+    rows.push({ label: item.label, block });
+    used += need;
+  }
+  if (rows.length === 0) {
+    return null;
+  }
+  let textWidth = 0;
+  for (const row of rows) {
+    ctx.font = `600 ${row.block.fontSize}px ${FONT_STACK}`;
+    for (const line of row.block.lines) {
+      textWidth = Math.max(textWidth, lineWidthOf(ctx, line));
+    }
+  }
+  return { rows, labelFont, labelWidth, gutter, pad, gap, panelWidth: pad * 2 + labelWidth + gutter + textWidth, height: used };
+}
+
+// A soft panel with one row per point: gold label (or dot) on the left, the caption on the right.
+function paintKeyPoints(ctx: CanvasRenderingContext2D, width: number, top: number, layout: PointsLayout, accent: string) {
+  const x0 = Math.round((width - layout.panelWidth) / 2);
+  tracePill(ctx, x0, top, layout.panelWidth, layout.height, Math.round(layout.pad * 0.7));
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.fill();
+  ctx.fillStyle = accent;
+  ctx.fillRect(x0, top + layout.pad, Math.max(3, Math.round(width * 0.004)), layout.height - layout.pad * 2);
+
+  let y = top + layout.pad;
+  for (const row of layout.rows) {
+    const firstLineMiddle = y + row.block.fontSize * 0.62;
+    const labelRight = x0 + layout.pad + layout.labelWidth;
+    if (row.label) {
+      ctx.font = `800 ${layout.labelFont}px ${FONT_STACK}`;
+      ctx.letterSpacing = `${Math.round(layout.labelFont * 0.12)}px`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = accent;
+      ctx.fillText(row.label, labelRight, firstLineMiddle, layout.labelWidth);
+      ctx.letterSpacing = '0px';
+    } else {
+      ctx.beginPath();
+      ctx.arc(labelRight - row.block.fontSize * 0.14, firstLineMiddle, row.block.fontSize * 0.14, 0, Math.PI * 2);
+      ctx.fillStyle = accent;
+      ctx.fill();
+    }
+    ctx.font = `600 ${row.block.fontSize}px ${FONT_STACK}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    row.block.lines.forEach((line, index) => {
+      ctx.fillText(line.map((word) => word.text).join(' '), labelRight + layout.gutter, y + index * row.block.lineHeight);
+    });
+    y += row.block.height + layout.gap;
+  }
+}
+
+// Points go in only when the space under the text group is big enough to look empty.
+function pointsForRoom(ctx: CanvasRenderingContext2D, width: number, height: number, options: CardOptions, room: number) {
+  return room > height * 0.08 ? fitKeyPoints(ctx, width, options.points, room) : null;
+}
+
 function drawHeadlineTemplate(ctx: CanvasCtx, width: number, height: number, options: CardOptions) {
   // Photo zone trimmed so the brand strip and text sit higher, leaving room for a readable subline.
   // The manual nudge shrinks (heading up) or grows (heading down) this zone.
-  const baseFactor = options.format === 'square' ? 0.5 : options.format === 'story' ? 0.6 : 0.55;
+  // A 9:16 frame (video opening, Deep Dive cover, Status) with key points gives the photo a little
+  // less height so the points fit instead of leaving the lower third empty.
+  const storyPoints = options.format === 'story' && parseKeyPoints(options.points).length > 0;
+  const baseFactor = options.format === 'square' ? 0.5 : options.format === 'story' ? (storyPoints ? 0.5 : 0.6) : 0.55;
   const photoHeight = Math.round(height * photoZoneFactor(baseFactor, options.headlineShift));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
@@ -567,14 +729,20 @@ function drawHeadlineTemplate(ctx: CanvasCtx, width: number, height: number, opt
   const available = height - bottomReserve(height, options) - groupTop;
   const group = fitHeadlineGroup(ctx, width, height, options, available, Math.round(width * (options.format === 'square' ? 0.056 : 0.062)));
 
-  const top = placeGroupTop(groupTop, available, group.groupHeight);
+  const pointsGap = Math.round(height * 0.032);
+  const points = pointsForRoom(ctx, width, height, options, available - group.groupHeight - pointsGap);
+  const top = placeGroupTop(groupTop, available, group.groupHeight + (points ? pointsGap + points.height : 0));
   paintHeadlineGroup(ctx, width, top, group, options.accent);
+  if (points) {
+    paintKeyPoints(ctx, width, top + group.groupHeight + pointsGap, points, options.accent);
+  }
 
   drawBottomStrips(ctx, width, height, options);
 }
 
 function drawUpdateTemplate(ctx: CanvasCtx, width: number, height: number, options: CardOptions) {
-  const photoHeight = Math.round(height * photoZoneFactor(options.format === 'square' ? 0.48 : 0.56, options.headlineShift));
+  const storyPoints = options.format === 'story' && parseKeyPoints(options.points).length > 0;
+  const photoHeight = Math.round(height * photoZoneFactor(options.format === 'square' ? 0.48 : storyPoints ? 0.48 : 0.56, options.headlineShift));
   drawBase(ctx, width, height, photoHeight, options);
   drawLogoBadge(ctx, width, options);
   const brandBottom = drawBrandStrip(ctx, width, photoHeight + Math.round(height * 0.006), options);
@@ -586,9 +754,14 @@ function drawUpdateTemplate(ctx: CanvasCtx, width: number, height: number, optio
   const available = height - bottomReserve(height, options) - groupTop - chipHeight - chipGap;
   const group = fitHeadlineGroup(ctx, width, height, options, available, Math.round(width * 0.054));
 
-  const chipTop = placeGroupTop(groupTop, available, group.groupHeight);
+  const pointsGap = Math.round(height * 0.032);
+  const points = pointsForRoom(ctx, width, height, options, available - group.groupHeight - pointsGap);
+  const chipTop = placeGroupTop(groupTop, available, group.groupHeight + (points ? pointsGap + points.height : 0));
   const chipBottom = drawChip(ctx, width, chipTop, options.chip);
   paintHeadlineGroup(ctx, width, chipBottom + chipGap, group, options.accent);
+  if (points) {
+    paintKeyPoints(ctx, width, chipBottom + chipGap + group.groupHeight + pointsGap, points, options.accent);
+  }
 
   drawBottomStrips(ctx, width, height, options);
 }
@@ -656,19 +829,47 @@ function drawStatTemplate(ctx: CanvasCtx, width: number, height: number, options
   ctx.fillText(statValue, width / 2, statTop);
 
   const words = splitHeadlineWords(options.headline || 'What this number means', options.highlight);
-  drawWrappedBlock(ctx, words, {
+  const maxBottom = height - bottomReserve(height, options);
+  let cursor = drawWrappedBlock(ctx, words, {
     width,
     top: statTop + Math.round(statFontSize * 1.16),
     maxWidth: width * 0.84,
     baseFontSize: Math.round(width * 0.04),
     minFontSize: 26,
     maxLines: options.format === 'story' ? 6 : 4,
-    maxBottom: height - bottomReserve(height, options),
+    maxBottom,
     weight: 600,
     accent: options.accent,
     color: '#ffffff',
     lineHeightFactor: 1.3,
   });
+
+  // The number's context sentence, then the key points: a stat card used to stop at the label and
+  // leave the lower half of the card empty.
+  const subline = options.subline.trim();
+  if (subline) {
+    const gap = Math.round(height * 0.018);
+    const block = ellipsizeBlock(
+      fitBlock(ctx, splitHeadlineWords(subline, ''), {
+        maxWidth: width * 0.84,
+        baseFontSize: Math.round(width * 0.03),
+        minFontSize: Math.round(width * 0.024),
+        maxLines: 3,
+        maxHeight: Math.max(0, maxBottom - cursor - gap),
+        weight: 500,
+        lineHeightFactor: 1.4,
+      }),
+      3,
+    );
+    if (block.lines.length > 0 && cursor + gap + block.height <= maxBottom) {
+      cursor = paintBlock(ctx, block, { width, top: cursor + gap, weight: 500, accent: options.accent, color: 'rgba(255, 255, 255, 0.72)' });
+    }
+  }
+  const pointsGap = Math.round(height * 0.03);
+  const points = pointsForRoom(ctx, width, height, options, maxBottom - cursor - pointsGap - Math.round(height * 0.012));
+  if (points) {
+    paintKeyPoints(ctx, width, cursor + pointsGap, points, options.accent);
+  }
 
   drawBottomStrips(ctx, width, height, options);
 }

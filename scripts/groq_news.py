@@ -631,7 +631,8 @@ CARD_SCHEMA = {"type": "object", "properties": {
     "headline": {"type": "string"}, "subline": {"type": "string"}, "highlight": {"type": "string"},
     "attribution": {"type": "string"}, "chip": {"type": "string"}, "statValue": {"type": "string"},
     "footer": {"type": "string"}, "dim": {"type": "number"},
-    "photoQuery": {"type": "string"}, "photoFallbacks": {"type": "array", "items": {"type": "string"}}}}
+    "photoQuery": {"type": "string"}, "photoFallbacks": {"type": "array", "items": {"type": "string"}},
+    "points": {"type": "array", "items": {"type": "string"}}}}
 WRITE_SCHEMA = {"type": "object", "properties": {
     "facebook": {"type": "string"}, "x": {"type": "string"}, "instagram": {"type": "string"},
     "whatsapp": {"type": "string"}, "card": CARD_SCHEMA},
@@ -645,7 +646,8 @@ VIDEO_SCHEMA = {"type": "object", "properties": {
 # The card paragraph of news_run_prompt.md, condensed (the worked example shows the rest).
 CARD_RULES = """CARD (the "card" object):
 - template: "headline" for most stories; "quote" when a strong quote under 15 words IS the story (headline = the exact quote, attribution = name and title); "update" for a new development on a story we already covered (chip = UPDATE); "stat" when one number is the story (statValue = the number, headline = its label).
-- headline: at most 9 words. subline: one sentence of context under it (headline and update templates; else ""). highlight: 2-4 words of the headline to colour; "" for tragedy. attribution / chip / statValue: only for their template, else "".
+- headline: at most 9 words. subline: one sentence of context under it (headline, update and stat templates - for stat, what the number means; quote: ""). highlight: 2-4 words of the headline to colour; "" for tragedy. attribution / chip / statValue: only for their template, else "".
+- points: 2 or 3 key facts shown on the card under the headline so its lower half isn't empty. Each "[LABEL] short fact": a 1-2 word ALL-CAPS label and at most 7 words, e.g. "[THE FUND] Paid into the Ghana Sports Fund". Never repeat the headline, subline or stat value; [] for tragedy.
 - footer: "Source: Outlet / Outlet". dim: 0.3 to 0.6, higher for somber stories.
 - photoQuery: the safe person, institution or place to show, UNAMBIGUOUS for an image search ("Tamale, Northern Region Ghana", not "Tamale", which finds the food; "Black Queens Ghana women's football team", not "Black Queens"). "" for sensitive stories.
 - photoFallbacks: 2 or 3 more subjects to try in order (other named people, the team, the institution, the venue, the town). Never victims or private individuals; [] for sensitive stories."""
@@ -724,8 +726,9 @@ CHECK_SCHEMA = {"type": "object", "properties": {
         "why": {"type": "string"}}}},
     "headline": {"type": "string"}, "subline": {"type": "string"},
     "facebook": {"type": "string"}, "x": {"type": "string"},
-    "narration": {"type": "array", "items": {"type": "string"}}},
-    "required": ["claims", "headline", "subline", "facebook", "x", "narration"]}
+    "narration": {"type": "array", "items": {"type": "string"}},
+    "points": {"type": "array", "items": {"type": "string"}}},
+    "required": ["claims", "headline", "subline", "facebook", "x", "narration", "points"]}
 
 
 def factcheck(story, written, log):
@@ -735,9 +738,11 @@ def factcheck(story, written, log):
     c = written["card"]
     q = story["quote"]
     narration = [str(n) for n in (c.get("narration") or [])]
+    points = [str(p) for p in (c.get("points") or [])]
     user = ("VERIFIED FACTS:\n" + "\n".join(f"- {f}" for f in story["facts"]) +
             (f"\nQUOTE: \"{q['text']}\" ({q['speaker']})" if q["text"] else "") +
             f"\nLABEL: {story['label']}\n\nTO CHECK:\nHEADLINE: {c.get('headline', '')}\nSUBLINE: {c.get('subline', '')}"
+            "\nPOINTS:\n" + ("\n".join(points) or "(none)") +
             f"\nFACEBOOK:\n{written['facebook']}\nX:\n{written['x']}\nNARRATION:\n" +
             ("\n".join(f"{i + 1}. {n}" for i, n in enumerate(narration)) or "(none)"))
     try:
@@ -749,7 +754,8 @@ def factcheck(story, written, log):
             "contradicted; 'wins the title' when the facts say it reached the final = unsupported; a weekday, date or "
             "number that isn't in the facts = unsupported. STEP 2: return the texts with every unsupported or "
             "contradicted claim fixed with the smallest change (or deleted). Change nothing else: keep the emojis, "
-            "hashtags, the source line and the closing question. Return the narration as the same number of lines.",
+            "hashtags, the source line and the closing question. Return the narration as the same number of lines, "
+            "and the points (each '[LABEL] fact') with any point you can't fix left out.",
             user, CHECK_SCHEMA, max_tokens=4000, temperature=0.1, reasoning_effort="medium")
     except GroqUnavailable as e:
         _say(log, f"  groq check: skipped ({str(e)[:80]})")
@@ -777,6 +783,9 @@ def factcheck(story, written, log):
     fixed = [str(n).strip() for n in data.get("narration") or []]
     if narration and len(fixed) == len(narration) and all(fixed):
         c["narration"] = fixed
+    fixed_points = [str(p).strip() for p in data.get("points") or [] if str(p).strip()]
+    if points and len(fixed_points) <= len(points):
+        c["points"] = fixed_points[:3]
     _say(log, f"  groq check ({USAGE.get('model', '?')}): fixed {len(problems)} claim(s): " + " | ".join(problems[:4]))
     return written
 
@@ -839,7 +848,7 @@ def scrub_written(written, story, original=None):
     for key in ("headline", "subline", "highlight", "footer", "photoQuery"):
         if isinstance(c.get(key), str):
             c[key] = scrub(c[key], ref)
-    for key in ("scenes", "narration", "photoQueries", "photoFallbacks"):
+    for key in ("scenes", "narration", "photoQueries", "photoFallbacks", "points"):
         if isinstance(c.get(key), list):
             c[key] = [scrub(str(x), ref) for x in c[key]]
     return written
@@ -1005,7 +1014,7 @@ def build_card(story, written, lead, used_slugs, log=None):
         "slug": slugify(str(c.get("headline")), used_slugs),
         "template": template,
         "headline": str(c.get("headline") or "").strip(),
-        "subline": str(c.get("subline") or "").strip() if template in ("headline", "update") else "",
+        "subline": str(c.get("subline") or "").strip() if template in ("headline", "update", "stat") else "",
         "highlight": "" if sensitive else str(c.get("highlight") or "").strip(),
         "attribution": str(c.get("attribution") or "").strip() if template == "quote" else "",
         "chip": (str(c.get("chip") or "").strip().upper() or "UPDATE") if template == "update" else "",
@@ -1018,6 +1027,7 @@ def build_card(story, written, lead, used_slugs, log=None):
         "articleUrl": article,
         "photoQuery": None if (sensitive and not pq) else pq,
         "photoFallbacks": [] if sensitive else [str(x).strip() for x in (c.get("photoFallbacks") or []) if str(x).strip()][:3],
+        "points": [] if sensitive else [str(x).strip() for x in (c.get("points") or []) if str(x).strip()][:3],
         "scenes": scenes,
         "narration": narration,
         "photoQueries": queries,

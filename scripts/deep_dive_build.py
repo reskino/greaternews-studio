@@ -830,6 +830,18 @@ def _source_names(post, n=2):
     return names[:n]
 
 
+def cover_points(spec):
+    """2-3 key facts for the lower half of the cover (the card engine shows them only where the cover
+    would otherwise look empty): the spec's cover.points, else the short key-fact lines of the post body."""
+    cover = spec.get("cover") or {}
+    points = [str(p).strip() for p in (cover.get("points") or []) if str(p).strip()]
+    if not points:
+        body = str((spec.get("post") or {}).get("body") or "")
+        lines = [ln.strip(" -•*\t") for ln in re.split(r"\n+|(?<=[.!?])\s+", body)]
+        points = [ln.rstrip(".") for ln in lines if 12 <= len(ln) <= 90]
+    return points[:3]
+
+
 def render_cover(spec, work):
     """Opening frame + thumbnail, drawn by the SAME card engine as the daily image posts
     (src/cardEngine.ts, 9:16 'story' format, via scripts/render_assets.py) so a Deep Dive looks like
@@ -857,6 +869,7 @@ def render_cover(spec, work):
     names = _source_names(spec.get("post") or {})
     card = {"slug": "cover", "template": "headline", "headline": headline,
             "subline": cover.get("subline", ""), "highlight": cover.get("highlight", ""),
+            "points": cover_points(spec),
             "footer": ("Source: " + " / ".join(names)) if names else "",
             "dim": cover.get("dim", 0.3), "formats": ["story"], "video": False,
             "photoUrl": photo_url, "articleUrl": None, "photoQuery": None if photo_url else (query or None)}
