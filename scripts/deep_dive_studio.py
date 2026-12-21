@@ -176,7 +176,7 @@ def _curate_prompt(stories, want):
         f"{i}. [{s['bucket']}] {s['title']} - {s.get('source', '')}" + (f" ({s['date']})" if s.get("date") else "")
         for i, s in enumerate(stories))
     system = (
-        "You are the commissioning editor for GreaterNews, a Ghana-first channel making 1-3 minute "
+        "You are the commissioning editor for GreaterNews, a channel for Ghanaians and Africans at home and abroad making 1-3 minute "
         "REFERENCED explainer videos. The audience is Ghanaian — and Ghanaians follow BOTH local news "
         "AND the world's biggest stories. Pick the headlines that make the strongest explainers for them, "
         "blending the two.\n"
@@ -247,10 +247,10 @@ def research_prompt(topic, length="auto"):
     }.get(length, f"Choose the length the story deserves: {short} for a single development; or {long_} "
                   f"when the story has several stages and enough verified facts to fill it. Never pad.")
     prompt = (
-        f"You are the GreaterNews deep-dive researcher. Research this story for a Ghana-first news "
-        f"channel: \"{topic}\". Web-search and verify with 2+ independent current sources. "
+        f"You are the GreaterNews deep-dive researcher. Research this story for GreaterNews, a news "
+        f"channel for Ghanaians and Africans at home and abroad: \"{topic}\". Web-search and verify with 2+ independent current sources. "
         f"Write TWO files. (1) content/deep-dive/{slug}.md: a cited brief — one-line summary, a Ghana/"
-        f"Africa angle if relevant, timeline, key facts (each with a source), the numbers, what's next, "
+        f"Africa angle ONLY if a source states a concrete link (never invent one or close on 'what it means for Ghana' without it), timeline, key facts (each with a source), the numbers, what's next, "
         f"and a numbered References list with URLs. (2) content/deep-dive/spec.json with EXACTLY this shape: "
         f'{{"slug":"{slug}","captions":"highlight","music":"generated","voice":"groq","groq_voice":"hannah",'
         f'"cover":{{"headline":"6-9 word Title Case card headline","highlight":"2-4 words of it to colour gold",'
@@ -353,7 +353,7 @@ def groq_deep_dive(topic, slug, prompt):
     try:
         brief, model = groq_research(
             f"Today is {date.today():%A %d %B %Y}. You are the GreaterNews deep-dive researcher. Search the web now "
-            f"and research this story for a Ghana-first news channel: \"{topic}\". Verify each fact with 2+ "
+            f"and research this story for GreaterNews, a news channel for Ghanaians and Africans at home and abroad: \"{topic}\". Verify each fact with 2+ "
             "independent current sources. The news hook must be from the last few days: if the latest reporting you "
             "find is older than a week, start the brief with the line STALE: and the date of the latest report. "
             "Older events are background only, and must be dated as past. Never invent facts, quotes, numbers or "

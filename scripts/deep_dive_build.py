@@ -32,6 +32,9 @@ import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from speakable import heard_coverage, speakable  # noqa: E402  numbers spelled out for the voice + spoken-words check
+
 SECRETS = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))
 OUT_DIR = os.path.join(ROOT, "content", "deep-dive")
 LOGO = os.path.join(ROOT, "public", "logo.png")
@@ -124,6 +127,24 @@ def groq_tts(text, path, voice_name=None):
     raise last_err or RuntimeError("Groq TTS failed on all keys")
 
 
+def groq_tts_checked(text, path, voice_name=None):
+    """The Groq voice on the spelled-out text (it misreads digits), checked with speech-to-text and
+    re-voiced up to twice when words are missing; the best take is kept."""
+    spoken = speakable(text)
+    keys = [k for k in (SECRETS["groq"].get("api_keys") or [SECRETS["groq"].get("api_key")]) if k]
+    best, best_cov = None, -1.0
+    for attempt in range(3):
+        groq_tts(spoken, path, voice_name)
+        audio = open(path, "rb").read()
+        cov = heard_coverage(audio, spoken, keys)
+        if cov > best_cov:
+            best, best_cov = audio, cov
+        if cov >= 0.75:
+            break
+        print(f"    (voice check: only {cov:.0%} of the words heard - re-voicing {attempt + 1}/2)")
+    open(path, "wb").write(best)
+
+
 def windows_tts(text, path):
     """Offline stopgap voice (Windows SAPI) — no quota. Lower quality than Groq/ElevenLabs."""
     tf = path + ".txt"
@@ -151,7 +172,7 @@ def approx_words(text, total):
     raw = text.split()
 
     def weight(w):
-        base = len(w) + 2
+        base = len(speakable(w) if any(ch.isdigit() for ch in w) else w) + 2   # "$90.62" takes long to say
         if w[-1:] in ".!?":
             base += 7  # sentence pause
         elif w[-1:] in ",;:":
@@ -179,7 +200,7 @@ def synthesize(text, path, voice, groq_voice=None):
         except Exception as e:
             print(f"  (ElevenLabs unavailable: {str(e)[:50]} -> Groq voice)")
     try:
-        groq_tts(text, path, groq_voice)
+        groq_tts_checked(text, path, groq_voice)
     except Exception as e:
         print(f"  (Groq voice unavailable: {str(e)[:70]} -> offline Windows voice)")
         windows_tts(text, path)
@@ -513,6 +534,10 @@ def names_match(text, names):
 def still_ok(source, url, title, names):
     if any(b in url.lower() for b in STOCK_BLOCK):
         return False
+    # News-agency and big-outlet photos are copyrighted (a Reuters-logo frame and a Reuters-style
+    # infographic reached a Dec 2026 Deep Dive): never take them from a Google image result.
+    if source is serper_images and (any(b in url.lower() for b in AGENCY_BLOCK) or AGENCY_TITLE.search(title or "")):
+        return False
     if LOOKALIKE.search(title or ""):
         return False
     # Google ranks by relevance, so trust its order; the fallbacks (Commons/Openverse/stock) must
@@ -527,6 +552,15 @@ STOCK_BLOCK = (
     "depositphotos", "123rf", "stock.adobe", "fotolia", "bigstock", "vecteezy",
     "agefotostock", "picfair", "canstockphoto", "adobestock", "shutter",
 )
+
+
+AGENCY_BLOCK = (
+    "reuters", "apnews", "ap.org", "afp.com", "afpforum", "gettyimages", "epa.eu", "bloomberg", "nytimes", "nyt.com",
+    "wsj.com", "ft.com", "cnn.com", "bbci.co.uk", "bbc.co", "aljazeera", "theguardian", "guim.co.uk", "washingtonpost",
+    "economist.com", "xinhua", "aa.com.tr", "skynews", "france24", "dw.com", "abcnews", "nbcnews", "cbsnews", "foxnews",
+    "independent.co.uk", "telegraph.co.uk", "dailymail", "thetimes", "cnbc", "usatoday", "latimes", "politico",
+)
+AGENCY_TITLE = re.compile(r"\b(reuters|ap photo|associated press|afp|getty images|epa|bloomberg|infographic)\b", re.I)
 
 
 def find_still(q, path):

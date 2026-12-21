@@ -248,7 +248,7 @@ def _coach_material(path):
 
 COACH_SCHEMA = {"type": "object", "properties": {"lessons": {"type": "array", "items": {"type": "string"}}},
                 "required": ["lessons"]}
-COACH_SYSTEM = ("You are the editor-in-chief of GreaterNews, a Ghana-first news page. When you are unavailable, a "
+COACH_SYSTEM = ("You are the editor-in-chief of GreaterNews, a news page for Ghanaians and Africans at home and abroad. When you are unavailable, a "
                 "smaller AI model (Groq) writes the posts from facts the research desk checked. Review its work against "
                 "the facts and against how you would have written it, then coach it.")
 

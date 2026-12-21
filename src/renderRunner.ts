@@ -262,7 +262,9 @@ async function run() {
         points: card.points?.length ? card.points : pointsFromScenes(card.scenes, card.headline ?? '', card.statValue ?? ''),
       };
 
-      for (const format of card.formats ?? ['portrait', 'story']) {
+      // Always a 9:16 card too: the Stories job (scripts/publish_stories.py) posts it full-screen.
+      const formats = Array.from(new Set<CardFormat>([...(card.formats ?? ['portrait']), 'story']));
+      for (const format of formats) {
         try {
           const canvas = document.createElement('canvas');
           drawCard(canvas, { ...options, format });
@@ -320,20 +322,17 @@ async function run() {
               report.beats.push({ query, kind: 'none' });
               continue;
             }
-            let image = media;
-            let repeat = false;
+            const image = media;
             if (seen.has(photoKey(image.src))) {
-              const other = query ? await withTimeout(findBestPhoto(query, { exclude: seen }), 30_000).catch(() => null) : null;
-              if (other) {
-                image = other.image;
-                beatPhotos[index] = image;
-                log(`${card.slug}: beat ${index + 1} photo was a repeat — swapped for ${other.credit}`, 'ok');
-              } else {
-                repeat = true;
-              }
+              // Never the same picture twice, and no second-best search for "another" photo: that is
+              // how an unrelated World Bank photo reached a Dec 2026 budget video. A text slide instead.
+              beatPhotos[index] = null;
+              report.beats.push({ query, kind: 'none', repeat: true });
+              log(`${card.slug}: beat ${index + 1} photo was a repeat — text slide`, 'ok');
+              continue;
             }
             seen.add(photoKey(image.src));
-            report.beats.push({ query, kind: 'photo', url: image.src, repeat });
+            report.beats.push({ query, kind: 'photo', url: image.src });
           }
         }
         const hasClips = beatPhotos.some(isBeatClip);

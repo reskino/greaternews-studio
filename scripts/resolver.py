@@ -29,6 +29,7 @@ from claude_client import MODEL, claude_json  # Claude first (Opus 5.5, official
 from claude_client import api_key as claude_api_key
 from claude_client import ClaudeUnavailable, claude_research
 from groq_client import GroqUnavailable, groq_json, groq_research  # the fallback provider
+from speakable import heard_coverage, speakable  # numbers spelled out + spoken-words check
 
 # Windows consoles default to cp1252, which can't print some characters.
 if hasattr(sys.stdout, "reconfigure"):
@@ -265,12 +266,28 @@ def _tts_chunks(text, limit=190):
     return [c for c in chunks if c]
 
 
+def _groq_tts_checked(chunk, keys, model, voice):
+    """Voice one chunk, check it was said in full, and re-voice (up to twice) if words are missing."""
+    best, best_cov = None, -1.0
+    for attempt in range(3):
+        wav = _groq_tts_once(chunk, keys, model, voice)
+        cov = heard_coverage(wav, chunk, keys)
+        if cov > best_cov:
+            best, best_cov = wav, cov
+        if cov >= 0.75:
+            break
+        print(f"  voice check: only {cov:.0%} of the words heard in '{chunk[:60]}...' - re-voicing ({attempt + 1}/2)",
+              flush=True)
+    return best
+
+
 def groq_tts(text, key, model, voice):
-    """Narration -> one WAV: voiced line by line (all Groq keys, rate-limit aware) and joined."""
+    """Narration -> one WAV: voiced line by line (all Groq keys, rate-limit aware), each line checked
+    against its script, and joined."""
     keys = [key] + [k for k in (load_secrets_dict().get("groq", {}).get("api_keys") or []) if k and k != key]
     frames, params = [], None
     for chunk in _tts_chunks(text):
-        with wave.open(io.BytesIO(_groq_tts_once(chunk, keys, model, voice))) as w:
+        with wave.open(io.BytesIO(_groq_tts_checked(chunk, keys, model, voice))) as w:
             if params is None:
                 params = w.getparams()
             frames.append(w.readframes(w.getnframes()))
@@ -288,6 +305,7 @@ def groq_tts(text, key, model, voice):
 # Returns (audio_bytes, content_type, None) on success, or (None, None, error_message) on failure.
 # `name` optionally overrides the specific voice within the engine (e.g. a Groq/Orpheus voice).
 def synthesize(text, voice, name=""):
+    text = speakable(text)   # numbers, money, ordinals... spelled out: the voices misread digits
     secrets = load_secrets_dict()
     if voice == "elevenlabs":
         conf = secrets.get("elevenlabs", {})

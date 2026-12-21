@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanAuthor, dedupeResults, extractEntities, searchWikipediaImages, titleMatchesQuery } from '../imageSearch';
+import { cleanAuthor, dedupeResults, usableLicense, extractEntities, searchWikipediaImages, titleMatchesQuery } from '../imageSearch';
 import type { ImageResult } from '../imageSearch';
 
 // The real 2026-11-25 API responses for "Pete Edochie", trimmed. Pages are keyed by id, so
@@ -133,5 +133,20 @@ describe('cleanAuthor', () => {
   it('keeps real names and shortens long ones', () => {
     expect(cleanAuthor('Amuzujoe')).toBe('Amuzujoe');
     expect(cleanAuthor('A very long photographer credit line here')).toBe('A very long photographe…');
+  });
+});
+
+describe('usableLicense', () => {
+  it('refuses NonCommercial and NoDerivatives licences', () => {
+    expect(usableLicense('CC BY-NC-ND 2.0')).toBe(false);
+    expect(usableLicense('CC BY-NC 4.0')).toBe(false);
+    expect(usableLicense('CC BY-ND 3.0')).toBe(false);
+  });
+
+  it('keeps public domain and attribution licences', () => {
+    expect(usableLicense('Public domain')).toBe(true);
+    expect(usableLicense('CC BY-SA 4.0')).toBe(true);
+    expect(usableLicense('CC BY 2.0')).toBe(true);
+    expect(usableLicense('CC0')).toBe(true);
   });
 });

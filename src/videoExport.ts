@@ -1,6 +1,7 @@
 import type { CardOptions } from './cardEngine';
 import { formatSizes } from './cardEngine';
-import { buildScenes, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay } from './videoScenes';
+import { speakable } from './speakable';
+import { buildScenes, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle } from './videoScenes';
 import type { BeatMedia, VideoScene } from './videoScenes';
 import { scheduleBed } from './videoAudio';
 import type { VideoSound } from './videoAudio';
@@ -103,6 +104,36 @@ export function voiceoverText(headline: string, scenes: string[], narration?: st
     .join('. ');
 }
 
+// Roughly how long a line takes to say: its length, with digits counting extra because the voice
+// reads them out as words ("5,418" -> "five thousand four hundred and eighteen").
+export function spokenWeight(line: string) {
+  const text = line.replace(/^\s*\[[^\]]*\]\s*/, '');
+  const digits = (text.match(/\d/g) ?? []).length;
+  return Math.max(8, text.length + digits * 6);
+}
+
+// One word's share of its line's speaking time: its length, numbers longer, and a pause after
+// punctuation (so subtitles stay with the voice).
+export function wordWeight(word: string) {
+  const digits = (word.match(/\d/g) ?? []).length;
+  const pause = /[.!?]$/.test(word) ? 6 : /[,;:]$/.test(word) ? 3 : 0;
+  return word.length + 2 + digits * 6 + pause;
+}
+
+// Per-scene share of the voiceover, in scene order (hero, beats..., close). null when the scenes and
+// the spoken lines don't line up one-to-one (then the timeline scales evenly instead).
+export function sceneWeights(built: Array<{ kind: string }>, headline: string, scenes: string[], narration?: string[]) {
+  const lines = (narration && narration.length ? narration : scenes).map((line) => stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, '')));
+  const beats = built.filter((scene) => scene.kind !== 'hero' && scene.kind !== 'cta').length;
+  if (beats === 0 || beats !== lines.length) return null;
+  let beat = 0;
+  return built.map((scene) => {
+    if (scene.kind === 'hero') return spokenWeight(headline);
+    if (scene.kind === 'cta') return spokenWeight(SIGN_OFF);
+    return spokenWeight(lines[beat++] ?? '');
+  });
+}
+
 // Fetch narration and decode it to a 48k AudioBuffer. No live AudioContext needed — an
 // OfflineAudioContext decodes and resamples, which also works in headless renders.
 async function fetchVoiceover(voice: VideoVoice, text: string, voiceName?: string): Promise<AudioBuffer | null> {
@@ -138,7 +169,7 @@ function drawClipScene(ctx: CanvasRenderingContext2D, scene: VideoScene, width: 
 
 // A story beat: backdrop (clips: their live frame, blurred, under the tint), the media frame with a
 // slow push-in, then the text layer sliding in.
-function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number) {
+function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number, accent: string) {
   const p = localMs / scene.durationMs;
   if (scene.clip) {
     ctx.save();
@@ -149,10 +180,11 @@ function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: numbe
   ctx.drawImage(scene.bitmap, offsetX, 0, width, height);
   if (scene.frame) drawMediaFrame(ctx, scene.frame, p, zoom, offsetX);
   drawOverlay(ctx, scene, height, localMs, offsetX);
+  drawSubtitle(ctx, scene, localMs, offsetX, accent);
 }
 
-function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number) {
-  if (scene.overlay) drawBeat(ctx, scene, width, height, localMs, zoom, offsetX);
+function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number, accent = '#f3c457') {
+  if (scene.overlay) drawBeat(ctx, scene, width, height, localMs, zoom, offsetX, accent);
   else if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
   else drawScene(ctx, scene.bitmap, width, height, localMs / scene.durationMs, zoom, offsetX);
 }
@@ -204,14 +236,37 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voiceBuffer: A
   const built = buildScenes(options, scenes, config.beatPhotos ?? []);
   const style = MOTION[config.motion ?? 'subtle'];
 
-  // Stretch the scenes to cover the narration (with a short tail), within sane bounds.
+  // Fit the scenes to the narration. Each slide is on screen while ITS line is spoken (hero = the
+  // headline hook, beat i = narration line i, close = the sign-off), so pictures match the words.
+  // Never capped: the 2.8x cap used to cut every narration past ~71s off mid-sentence (Dec 2026).
   if (voiceBuffer && built.length > 0) {
-    const currentTotal = built.reduce((sum, scene) => sum + scene.durationMs, 0);
-    const targetTotal = voiceBuffer.duration * 1000 + 900;
-    const scale = Math.max(0.6, Math.min(2.8, targetTotal / currentTotal));
-    built.forEach((scene) => {
-      scene.durationMs = Math.round(scene.durationMs * scale);
-    });
+    const voiceMs = voiceBuffer.duration * 1000 + 900;
+    const weights = sceneWeights(built, options.headline, scenes, config.narration);
+    if (weights) {
+      const sum = weights.reduce((a, b) => a + b, 0);
+      built.forEach((scene, i) => {
+        const floor = scene.kind === 'hero' ? 2200 : scene.kind === 'cta' ? 2400 : 2000;
+        scene.durationMs = Math.max(floor, Math.round((voiceMs * weights[i]) / sum));
+      });
+    } else {
+      const currentTotal = built.reduce((total, scene) => total + scene.durationMs, 0);
+      const scale = Math.max(0.6, voiceMs / currentTotal);
+      built.forEach((scene) => {
+        scene.durationMs = Math.round(scene.durationMs * scale);
+      });
+    }
+  }
+
+  // Live subtitles: each slide shows the words of its own narration line as they're spoken.
+  if (voiceBuffer && config.narration?.length) {
+    const lines = config.narration.map((line) => stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, '')));
+    const beats = built.filter((scene) => scene.kind !== 'hero' && scene.kind !== 'cta');
+    if (lines.length === beats.length) {
+      beats.forEach((scene, i) => {
+        const words = lines[i].split(/\s+/).filter(Boolean);
+        scene.subtitle = { words, weights: words.map(wordWeight) };
+      });
+    }
   }
 
   const starts: number[] = [];
@@ -283,14 +338,14 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voiceBuffer: A
     const a = inTransition ? easeOutCubic((style.transitionMs - remaining) / style.transitionMs) : 0;
 
     if (inTransition && style.transition === 'slide') {
-      drawAny(ctx!, built[index], width, height, local, style.zoom, -width * a);
-      drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, width * (1 - a));
+      drawAny(ctx!, built[index], width, height, local, style.zoom, -width * a, options.accent);
+      drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, width * (1 - a), options.accent);
     } else {
-      drawAny(ctx!, built[index], width, height, local, style.zoom, 0);
+      drawAny(ctx!, built[index], width, height, local, style.zoom, 0, options.accent);
       if (inTransition && style.transition === 'crossfade') {
         ctx!.save();
         ctx!.globalAlpha = a;
-        drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, 0);
+        drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, 0, options.accent);
         ctx!.restore();
       }
     }
@@ -633,7 +688,7 @@ export async function exportCardVideo(
   let voiceBuffer: AudioBuffer | null = null;
   if (voice !== 'none') {
     try {
-      voiceBuffer = await fetchVoiceover(voice, voiceoverText(options.headline, scenes, config.narration), config.voiceName);
+      voiceBuffer = await fetchVoiceover(voice, speakable(voiceoverText(options.headline, scenes, config.narration)), config.voiceName);
     } catch {
       voiceBuffer = null;
     }

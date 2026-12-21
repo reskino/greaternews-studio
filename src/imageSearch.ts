@@ -722,6 +722,12 @@ export function photoKey(src: string): string {
 
 type PhotoPick = { image: HTMLImageElement; credit: string; url: string };
 
+// GreaterNews is a commercial page that crops and overlays photos, so NonCommercial (NC) and
+// NoDerivatives (ND) licences are out — a CC BY-NC-ND World Bank photo reached a Dec 2026 video.
+export function usableLicense(license: string) {
+  return !/\b(NC|ND)\b|non-?commercial|no-?deriv/i.test(license ?? '');
+}
+
 async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<PhotoPick | null> {
   // No human reviews these before they're scheduled, so be strict: only the lead image of the
   // article the query names, then keyword matches that are demonstrably OF the query.
@@ -732,7 +738,9 @@ async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<
   ]);
   const ok = (result: PromiseSettledResult<ImageResult[]>) => (result.status === 'fulfilled' ? result.value : []);
   const keyword = [...ok(commons), ...ok(openverse)].filter((result) => titleMatchesQuery(result.title, query));
-  const licensed = dedupeResults([...ok(wiki), ...keyword]).filter((result) => !exclude?.has(photoKey(result.fullUrl)));
+  const licensed = dedupeResults([...ok(wiki), ...keyword])
+    .filter((result) => !exclude?.has(photoKey(result.fullUrl)))
+    .filter((result) => usableLicense(result.license));
   for (const candidate of licensed.slice(0, 5)) {
     try {
       const image = await loadImageWithProxyFallback(candidate.fullUrl);

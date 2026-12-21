@@ -45,6 +45,10 @@ export type VideoScene = {
   frame?: MediaFrame;
   overlay?: HTMLCanvasElement;
   pieces?: ScenePiece[];
+  /** Where this slide's live subtitles go (a band reserved at the bottom of the readable area). */
+  subRect?: Rect;
+  /** The words spoken during this slide (filled in by the video timeline), shown as subtitles. */
+  subtitle?: { words: string[]; weights: number[] };
 };
 
 export function isBeatClip(media: BeatMedia | undefined): media is BeatClip {
@@ -313,13 +317,20 @@ function drawBackdropGlow(ctx: Ctx, width: number, height: number, strength: num
   ctx.fillRect(0, height * 0.55, width, height * 0.45);
 }
 
-function renderBeat(options: CardOptions, beat: Beat, index: number, count: number, media: BeatMedia, width: number, height: number): VideoScene {
+function renderBeat(options: CardOptions, beat: Beat, index: number, count: number, media: BeatMedia, width: number, height: number, allowMainPhoto = true): VideoScene {
   const clip = isBeatClip(media) ? media : null;
-  const photo = clip ? null : (media as HTMLImageElement | null) ?? options.photo;
+  const photo = clip ? null : (media as HTMLImageElement | null) ?? (allowMainPhoto ? options.photo : null);
+  // A text slide still gets the main photo as its blurred backdrop, so it doesn't look empty.
+  const backdrop = clip ? null : photo ?? options.photo;
   const source = clip ? clip.video : photo;
-  const zone = safeZone(width, height);
+  const fullZone = safeZone(width, height);
   const tall = isTall(width, height);
-  const innerW = width - zone.side * 2;
+  const innerW = width - fullZone.side * 2;
+  // The bottom of the readable band is kept for live subtitles (most people watch with the sound off).
+  const subH = Math.round(width * (tall ? 0.16 : 0.12));
+  const subGap = Math.round(width * 0.025);
+  const zone = { ...fullZone, bottom: fullZone.bottom - subH - subGap };
+  const subRect: Rect = { x: fullZone.side, y: fullZone.bottom - subH, w: innerW, h: subH };
   const zoneH = zone.bottom - zone.top;
 
   const overlay = makeCanvas(width, height);
@@ -376,9 +387,9 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
   if (!clip) {
     bctx.fillStyle = BG;
     bctx.fillRect(0, 0, width, height);
-    if (photo) drawBlurredCover(bctx, photo, width, height);
+    if (backdrop) drawBlurredCover(bctx, backdrop, width, height);
   }
-  bctx.fillStyle = source ? 'rgba(6, 6, 6, 0.72)' : 'rgba(6, 6, 6, 0)';
+  bctx.fillStyle = source || backdrop ? 'rgba(6, 6, 6, 0.72)' : 'rgba(6, 6, 6, 0)';
   bctx.fillRect(0, 0, width, height);
   drawBackdropGlow(bctx, width, height, source ? 0.08 : 0.12);
   if (frame) {
@@ -393,7 +404,89 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
   }
 
   const kind: SceneKind = clip ? 'beat-clip' : photo ? 'beat-photo' : 'beat-brand';
-  return { bitmap, durationMs: 3200, kind, clip: clip ?? undefined, frame, overlay, pieces };
+  return { bitmap, durationMs: 3200, kind, clip: clip ?? undefined, frame, overlay, pieces, subRect };
+}
+
+// ---- live subtitles ------------------------------------------------------------------------------
+
+/** Groups of up to 3 words (and ~22 characters): one group on screen at a time. */
+export function subtitleChunks(words: string[]): number[][] {
+  const chunks: number[][] = [];
+  let current: number[] = [];
+  let chars = 0;
+  words.forEach((word, i) => {
+    if (current.length && (current.length >= 3 || chars + word.length > 22)) {
+      chunks.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(i);
+    chars += word.length + 1;
+    if (/[.!?,;:]$/.test(word)) {   // a pause ends the group
+      chunks.push(current);
+      current = [];
+      chars = 0;
+    }
+  });
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+/** Which word is being spoken `localMs` into the slide (the voice is spread by each word's weight). */
+export function wordAt(weights: number[], durationMs: number, localMs: number) {
+  const lead = 120;
+  const tail = Math.min(500, durationMs * 0.08);
+  const span = Math.max(1, durationMs - lead - tail);
+  const total = weights.reduce((a, b) => a + b, 0) || 1;
+  let t = (localMs - lead) / span;
+  if (t < 0) return 0;
+  for (let i = 0; i < weights.length; i += 1) {
+    t -= weights[i] / total;
+    if (t < 0) return i;
+  }
+  return weights.length - 1;
+}
+
+/** Deep Dive-style captions: the current word group in bold capitals on a dark pill, the word being
+ *  said in gold. Drawn every frame inside the slide's reserved subtitle band. */
+export function drawSubtitle(ctx: CanvasRenderingContext2D, scene: VideoScene, localMs: number, offsetX: number, accent: string) {
+  const sub = scene.subtitle;
+  const rect = scene.subRect;
+  if (!sub || !rect || sub.words.length === 0) return;
+  const current = wordAt(sub.weights, scene.durationMs, localMs);
+  const chunk = subtitleChunks(sub.words).find((c) => c.includes(current)) ?? [];
+  if (chunk.length === 0) return;
+  const words = chunk.map((i) => sub.words[i].toUpperCase());
+  let font = Math.round(rect.h * 0.4);
+  const c = ctx as Ctx;
+  const measure = () => {
+    c.font = `800 ${font}px ${FONT_STACK}`;
+    return words.reduce((w, word, i) => w + c.measureText(word).width + (i ? c.measureText(' ').width : 0), 0);
+  };
+  let textW = measure();
+  while (textW > rect.w * 0.9 && font > rect.h * 0.22) {
+    font -= 2;
+    textW = measure();
+  }
+  const padX = Math.round(font * 0.55);
+  const pillH = Math.round(font * 1.55);
+  const pillW = Math.min(rect.w, textW + padX * 2);
+  const x = Math.round(rect.x + (rect.w - pillW) / 2) + offsetX;
+  const y = Math.round(rect.y + (rect.h - pillH) / 2);
+  c.save();
+  roundRect(c, x, y, pillW, pillH, Math.round(pillH * 0.28));
+  c.fillStyle = 'rgba(0, 0, 0, 0.66)';
+  c.fill();
+  c.textAlign = 'left';
+  c.textBaseline = 'middle';
+  let wx = x + (pillW - textW) / 2;
+  const space = c.measureText(' ').width;
+  words.forEach((word, k) => {
+    c.fillStyle = chunk[k] === current ? accent : '#ffffff';
+    c.fillText(word, wx, y + pillH / 2 + font * 0.04);
+    wx += c.measureText(word).width + space;
+  });
+  c.restore();
 }
 
 /** The beat's photo / clip inside its rounded frame, with a slow push-in (p = 0…1 through the scene). */
@@ -496,8 +589,15 @@ export function buildScenes(options: CardOptions, beats: string[], beatPhotos: B
   }
 
   const scenes: VideoScene[] = [{ bitmap: hero, durationMs: 3500, kind: 'hero' }];
+  // A beat with no media of its own may show the card's main photo ONCE; after that it is a text
+  // slide over the blurred main photo. (Before Dec 2026 every such beat re-used the main photo, so
+  // one picture could fill four slides of the same video.)
+  let mainPhotoUsed = false;
   clean.map(parseBeat).forEach((beat, index) => {
-    scenes.push(renderBeat(options, beat, index, clean.length, beatPhotos[index] ?? null, width, height));
+    const own = beatPhotos[index] ?? null;
+    const allowMain = !own && !mainPhotoUsed;
+    if (allowMain) mainPhotoUsed = true;
+    scenes.push(renderBeat(options, beat, index, clean.length, own, width, height, allowMain));
   });
   scenes.push({ bitmap: renderCta(options, width, height), durationMs: 2600, kind: 'cta' });
   return scenes;

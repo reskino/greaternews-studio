@@ -115,7 +115,23 @@ def probe_video(path):
     return out
 
 
-def video_frames(path, duration, count=6, width=200):
+def slide_indices(card, captions):
+    """Which of the card's video slides the editor meant, from the caption text it read off the frames."""
+    scenes = [re.sub(r"^\s*\[[^\]]*\]\s*", "", s) for s in (card.get("scenes") or [])]
+    out = []
+    for cap in captions:
+        ct = tokens(cap)
+        if not ct:
+            continue
+        scores = [jaccard(ct, tokens(s)) for s in scenes]
+        if scores and max(scores) >= 0.34:
+            i = scores.index(max(scores))
+            if i not in out:
+                out.append(i)
+    return out
+
+
+def video_frames(path, duration, count=10, width=170):
     """`count` frames spread through the video, side by side in one image (for the editor review)."""
     from PIL import Image
     frames = []
@@ -229,7 +245,7 @@ def check_card(label, slug, card, f, voice_wanted):
             f.add_story(slug, HOLD, "NO PHOTO: the card has only the placeholder background")
     for err in report.get("errors", [])[:2]:
         f.add_story(slug, WARN, f"render error: {err[:120]}")
-    repeats = [b for b in report.get("beats", []) if b.get("repeat")]
+    repeats = [b for b in report.get("beats", []) if b.get("repeat") and b.get("kind") == "photo"]
     if repeats:
         f.add_story(slug, WARN, f"video repeats a photo in {len(repeats)} beat(s)")
     return report
@@ -250,7 +266,33 @@ def check_video(path, card, voice_wanted):
             problems.append("video has no sound track (narration missing)")
         elif info["mean_db"] is not None and info["mean_db"] < -45:
             problems.append(f"video is silent (mean {info['mean_db']:.0f} dB): narration missing")
+        elif card and card.get("narration"):
+            problems += voice_problems(path, card)
     return problems
+
+
+def voice_problems(path, card):
+    """Listen to the finished video: did the voice say the whole script, and did it get to the end?
+    (Dec 2026: narrations were cut off at ~71s and the voice dropped amounts.) Any problem posts the
+    card image instead of the video."""
+    try:
+        from groq_client import keys
+        from speakable import coverage, transcribe
+        audio = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
+                                "-f", "mp3", "-"], capture_output=True, timeout=120, creationflags=NO_WINDOW).stdout
+        heard = transcribe(audio, keys(), "video.mp3", "audio/mpeg") if audio else None
+    except Exception:
+        return []   # can't check: don't block on the checker itself
+    if heard is None:
+        return []
+    out = []
+    script = " ".join(card.get("narration") or [])
+    share = coverage(script, heard)
+    if share < 0.85:
+        out.append(f"the voice dropped words: only {share:.0%} of the script was heard")
+    if not re.search(r"news\s+you\s+can\s+trust|follow\s+greater\s*news", heard[-160:], re.I):
+        out.append("the video stops before the narration ends (no sign-off heard)")
+    return out
 
 
 def check_item(idx, item, card, f, label, others, recent):
@@ -314,7 +356,7 @@ def suggest_photo_subjects(card, why, log):
     from claude_client import ClaudeUnavailable, claude_json
     headline = card.get("headline") or ""
     tried = [q for q in [card.get("photoQuery")] + list(card.get("photoFallbacks") or []) if q]
-    system = ("You are the photo editor of GreaterNews, a Ghana-first news page. Suggest photo SUBJECTS a "
+    system = ("You are the photo editor of GreaterNews, a news page for Ghanaians and Africans at home and abroad. Suggest photo SUBJECTS a "
               "Wikipedia/Wikimedia Commons or news image search will find for a news card: a named person, team, "
               "building, place or organisation that the story is actually about. Most specific first. Never "
               "suggest victims, the injured, children in crime stories or private individuals; for those stories "
@@ -385,13 +427,14 @@ def rerender(label, slugs, log):
 
 # ---- the editor review (Claude looks at the posts) ----------------------------------------------
 
-REVIEW_SYSTEM = """You are the duty editor of GreaterNews, a Ghana-first Facebook news page ("News You Can Trust"). Nothing reaches the page until you pass it. For each post you get its rendered card image (or a strip of frames from its video) and its caption. The news itself was verified against sources earlier: do NOT judge whether the events are true or recent (your knowledge may be out of date); judge the presentation and its consistency.
+REVIEW_SYSTEM = """You are the duty editor of GreaterNews, a Facebook news page for Ghana, Africa and the world ("News You Can Trust"). Nothing reaches the page until you pass it. For each post you get its rendered card image (or a strip of frames from its video) and its caption. The news itself was verified against sources earlier: do NOT judge whether the events are true or recent (your knowledge may be out of date); judge the presentation and its consistency.
 
 Check each post:
-1. PHOTO: is there a real photo? Does it show the story's actual subject (the right person, team, place or institution), or at least a fair, non-misleading illustration of it? Flag a wrong subject (e.g. a power station for a story about the NPP political party; a men's team for a women's team story; a different person), an outlet logo or generic site banner used as the photo, watermarks, and anything unsafe (victims, bodies, injured people, children in crime stories).
+1. PHOTO: is there a real photo? Does it show the story's actual subject (the right person, team, place or institution), or at least a fair, non-misleading illustration of it? Flag a wrong subject (e.g. a power station for a story about the NPP political party; a men's team for a women's team story; a different person), an outlet logo or generic site banner used as the photo, watermarks, and anything unsafe (victims, bodies, injured people, children in crime stories). Be strict: a stock-style photo of random, identifiable members of the public (e.g. two people holding cash for a salaries story) is NOT acceptable: set photo_wrong and suggest the institution, place or named person instead.
 2. CARD TEXT: readable, not cut off or overlapping, spelled right, consistent with the caption (names, numbers, scores, dates).
 3. CAPTION: complete, no leftover placeholders or instructions to the editor, no contradictions with the card, a source is credited.
 4. VIDEO FRAMES (when given): text readable, no blank or broken frames. The small gold chip above each caption (THE STORY, THE REASON, WHAT'S NEXT...) is a section label by design, not placeholder text.
+5. VIDEO SLIDE PHOTOS (when frames are given): each slide's framed photo must show that slide's subject, or a fair illustration of it. Put in bad_slides the caption text (as you read it on the frame) of every slide whose photo is unrelated or misleading: random people or a stock photo that doesn't fit, the wrong person, a different country's scene, another outlet's logo or watermark, an infographic or screenshot from another outlet. Slides with no photo (text over a blurred background) are fine.
 
 Verdicts: "ok" = publish. "warn" = publish, but tell the editor about a small issue. "hold" = do NOT publish. Use hold only for problems that would embarrass the page or mislead readers: no photo; a wrong-subject or unsafe photo; text cut off or unreadable; card and caption about different stories or contradicting each other; placeholder or instruction text.
 If the photo is missing or wrong, set photo_wrong true and give 2-4 better photo subjects that a Wikipedia/Commons or news image search would find (most specific first). Keep each problem to one short sentence."""
@@ -404,7 +447,8 @@ REVIEW_SCHEMA = {
         "problems": {"type": "array", "items": {"type": "string"}},
         "photo_wrong": {"type": "boolean"},
         "photo_subjects": {"type": "array", "items": {"type": "string"}},
-    }, "required": ["id", "verdict", "problems", "photo_wrong", "photo_subjects"]}}},
+        "bad_slides": {"type": "array", "items": {"type": "string"}},
+    }, "required": ["id", "verdict", "problems", "photo_wrong", "photo_subjects", "bad_slides"]}}},
     "required": ["posts"],
 }
 
@@ -492,7 +536,7 @@ def ai_review(label, packet, log):
             posts.append(f"Image ({caption}): {path.replace(chr(92), '/')}")
         posts.append("")
     shape = ('{"posts":[{"id":"<post id>","verdict":"ok|warn|hold","problems":["..."],'
-             '"photo_wrong":false,"photo_subjects":[]}]}')
+             '"photo_wrong":false,"photo_subjects":[],"bad_slides":[]}]}')
     prompt = (REVIEW_SYSTEM + "\n\nUse the Read tool to look at EVERY image file listed below. Then use the Write tool "
               f"to write ONLY your verdict JSON to {out_path} in exactly this shape: {shape}\n\n" + "\n".join(posts))
 
@@ -637,6 +681,40 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
             f, stories = run_checks()
             again, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in wrong if s in stories}), log)
             verdicts.update(again)
+        # REPAIR 3: video slides whose photo doesn't fit become text slides (their photo subject is
+        # cleared) and the video is rendered once more. A wrong picture is worse than none.
+        bad = {}
+        for slug, v in verdicts.items():
+            card = cards.get(slug)
+            if not card or slug in repaired or not card.get("scenes"):
+                continue
+            idx = slide_indices(card, v.get("bad_slides") or [])
+            if idx:
+                bad[slug] = idx
+        if bad and fix and not dry_run:
+            for slug, idx in bad.items():
+                queries = list(cards[slug].get("photoQueries") or [])
+                queries += [""] * (len(cards[slug]["scenes"]) - len(queries))
+                for i in idx:
+                    queries[i] = ""
+                cards[slug]["photoQueries"] = queries
+                summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: {len(idx)} slide photo(s) that didn't fit "
+                                           "replaced with text slides")
+            _save_json(cards_path, spec)
+            log(f"  supervisor: re-rendering {len(bad)} video(s) with unfitting slide photos: {', '.join(bad)}")
+            rerender(label, list(bad), log)
+            repaired |= set(bad)
+            f, stories = run_checks()
+            # Strict: look again, and a video that still shows an unfitting photo is not posted as video.
+            again, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in bad if s in stories}), log)
+            for slug, v in again.items():
+                verdicts[slug] = v
+                if v.get("bad_slides"):
+                    still = "; ".join(v["bad_slides"])[:120]
+                    f.add_story(slug, WARN, f"slide photos still don't fit after a repair ({still}) - posting the card image")
+                    for idx, it in pending:
+                        if slug_of(it) == slug and it.get("video"):
+                            it["video"] = None   # the card image goes out instead of the flawed video
         for slug, v in verdicts.items():
             for msg in v.get("problems", [])[:3]:
                 f.add_story(slug, HOLD if v.get("verdict") == "hold" else WARN, f"editor: {msg}")

@@ -322,8 +322,8 @@ def pick_lineup(stories, slot, log):
         data = groq_json(
             f"You are the GreaterNews duty editor choosing the {slot} line-up for Ghanaians at home and abroad.",
             f"Pick the {n} strongest stories, strongest first (the first one leads the day and gets a video). "
-            "Daily mix: Ghana politics 1-2, Ghana business 1, sports 1-2, entertainment 1, world 1-2, tech optional. "
-            "Spread the buckets, Ghana first; CONFIRMED before REPORTS. Return the ids.\n\nCandidates:\n" + lines,
+            "Daily mix: world 2 (biggest global stories, Africa included), Ghana politics 1-2, business 1, sport 1, entertainment or tech optional. "
+            "Spread the buckets; CONFIRMED before REPORTS. Return the ids.\n\nCandidates:\n" + lines,
             {"type": "object", "properties": {"picks": {"type": "array", "items": {"type": "integer"}}},
              "required": ["picks"]}, max_tokens=1500)
         ids = []
@@ -461,8 +461,8 @@ def group_and_pick(items, slot, covered, log, n):
         "Headlines from Google News (id | bucket | outlet | age | headline):\n" + listing +
         "\n\nAlready covered, skip these stories:\n" + "\n".join(f"- {h}" for h in covered[-30:]) +
         f"\n\nGroup the headlines that report the SAME story. Then rank up to {n} stories, strongest first (the first "
-        "leads the day and gets a video). Daily mix: Ghana politics 1-2, Ghana business 1, sports 1-2, entertainment 1, "
-        "world 1-2, tech optional. Ghana first. Stories carried by 2+ different outlets OTHER THAN 3News first (a "
+        "leads the day and gets a video). Daily mix: world 2 (biggest global stories, Africa included), Ghana politics 1-2, business 1, sport 1, entertainment or tech optional. "
+        "Stories carried by 2+ different outlets OTHER THAN 3News first (a "
         "story only 3News carries can't be used). Skip opinion pieces, old stories, adverts and gossip. Return the "
         f"full {n} if there are that many. For each story give every id that covers it, its bucket (one of: "
         + ", ".join(BUCKETS) + ") and a plain headline.",
@@ -653,8 +653,8 @@ CARD_RULES = """CARD (the "card" object):
 - photoFallbacks: 2 or 3 more subjects to try in order (other named people, the team, the institution, the venue, the town). Never victims or private individuals; [] for sensitive stories."""
 
 VIDEO_RULES = """You write the script for a GreaterNews short vertical news video, from verified facts only.
-- scenes: 4 to 6 on-screen captions in order. Each is an ALL-CAPS section label in brackets AND a caption of 3-6 words, e.g. "[THE STORY] BoG admits GH¢5 note error". Never the label alone, never a full sentence.
-- narration: one fuller spoken sentence per scene (about 18-28 words), same order, that tells the story. Only the verified facts; no hashtags; NO sign-off (never "Follow GreaterNews" or "News you can trust": the video adds it once).
+- scenes: 4 to 5 on-screen captions in order. Each is an ALL-CAPS section label in brackets AND a caption of 3-6 words, e.g. "[THE STORY] BoG admits GH¢5 note error". Never the label alone, never a full sentence.
+- narration: one fuller spoken sentence per scene (15-22 words; at most 100 words in all, so the video runs 40-55 seconds), same order, that tells the story. Only the verified facts; no hashtags; NO sign-off (never "Follow GreaterNews" or "News you can trust": the video adds it once).
 - photoQueries: one concrete licensed-photo subject per scene (a named person, place, building, team or thing), Ghana-aware, same order, each different; "" for a scene with nothing safe to show.
 - sound: newsroom (steady hard news), uplift (sport, entertainment, good news), calm (somber or tragic), breaking (urgent), documentary (features) or tech (technology, innovation, business)."""
 
