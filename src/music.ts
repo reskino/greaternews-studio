@@ -1,7 +1,7 @@
 // Optional user-provided music tracks. Drop audio files in public/music/ and list them in
 // public/music/tracks.json ([{ file, label }]); they show up as selectable video sounds and are
 // mixed under the voiceover. Served from the app's own origin, so no CORS issues.
-export type MusicTrack = { id: string; label: string; url: string };
+export type MusicTrack = { id: string; label: string; url: string; mood?: string };
 
 // A sound value of `track:<file>` refers to a user track; anything else is a built-in synth mood.
 export function isTrackId(sound: string): boolean {
@@ -15,13 +15,39 @@ export async function loadMusicTracks(): Promise<MusicTrack[]> {
     if (!response.ok) {
       return [];
     }
-    const raw = (await response.json()) as Array<{ file?: string; label?: string }>;
+    const raw = (await response.json()) as Array<{ file?: string; label?: string; mood?: string }>;
     return raw
       .filter((track) => track && track.file)
-      .map((track) => ({ id: `track:${track.file}`, label: String(track.label || track.file), url: `${base}music/${track.file}` }));
+      .map((track) => ({ id: `track:${track.file}`, label: String(track.label || track.file), url: `${base}music/${track.file}`, mood: track.mood }));
   } catch {
     return [];
   }
+}
+
+// Which real tracks suit a story's mood (tracks.json "mood"), closest first. A somber story never gets
+// an upbeat track: with nothing suitable the video is voice-only (no generated tone - it sounded like a hum).
+const MOOD_FAMILY: Record<string, string[]> = {
+  newsroom: ['newsroom', 'documentary', 'tech', 'breaking'],
+  breaking: ['breaking', 'newsroom'],
+  documentary: ['documentary', 'newsroom', 'calm'],
+  tech: ['tech', 'newsroom', 'documentary'],
+  calm: ['calm', 'documentary'],
+  uplift: ['uplift', 'afro', 'anthem'],
+  afro: ['afro', 'uplift'],
+  anthem: ['anthem', 'uplift'],
+  lofi: ['lofi', 'calm'],
+};
+
+export function trackForMood(mood: string | undefined, tracks: MusicTrack[], seed = ''): MusicTrack | null {
+  for (const want of MOOD_FAMILY[mood ?? ''] ?? []) {
+    const fits = tracks.filter((track) => (track.mood ?? '').toLowerCase() === want);
+    if (fits.length) {
+      let hash = 0;
+      for (const ch of seed) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+      return fits[hash % fits.length]; // different stories get different tracks of the same mood
+    }
+  }
+  return null;
 }
 
 // Resolve a `track:<file>` sound to its URL using a loaded track list.

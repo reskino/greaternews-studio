@@ -7,11 +7,43 @@ import { fetchArticleImage } from './article';
 import { extractEntities, findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey } from './imageSearch';
 import { exportCardVideo, videoExportSupported } from './videoExport';
 import type { VideoSound } from './videoExport';
-import { findBestClip } from './newsClips';
+import { findBestClip, loadClipVideo } from './newsClips';
 import { isBeatClip } from './videoScenes';
-import type { BeatMedia } from './videoScenes';
+import { trackForMood } from './music';
+import type { MusicTrack } from './music';
+import type { BeatClip, BeatMedia } from './videoScenes';
 
 const SERVER = 'http://localhost:5198';
+
+// Stock b-roll for a video slide, via the PC voice helper (it downloads from Pexels once and serves the
+// file with CORS + byte ranges, so the canvas stays clean and the clip can seek).
+const HELPER = 'http://127.0.0.1:5199';
+// `used`: the stock clips this video already shows (no clip twice in one video); the pick is added.
+async function stockClip(query: string, line: string, used: Set<string>): Promise<BeatClip | null> {
+  const request = `${HELPER}/stockclip?q=${encodeURIComponent(query)}&line=${encodeURIComponent(line.slice(0, 400))}` +
+    `&exclude=${encodeURIComponent([...used].join(','))}`;
+  const response = await fetch(request, { signal: AbortSignal.timeout(80_000) }).catch(() => null);
+  if (!response?.ok) return null;
+  const { url, label, id } = (await response.json()) as { url?: string; label?: string; id?: string };
+  if (!url) return null;
+  const video = await loadClipVideo(url).catch(() => null);
+  if (!video) return null;
+  if (id) used.add(String(id));
+  return { video, label: label || 'Illustrative footage', start: 0 };
+}
+
+// The real music tracks in public/music/ (tracks.json with a "mood" per track), read once per render.
+let tracksCache: Promise<MusicTrack[]> | null = null;
+function serverTracks(): Promise<MusicTrack[]> {
+  tracksCache ??= fetch(`${SERVER}/music/tracks.json`, { cache: 'no-cache' })
+    .then((r) => (r.ok ? r.json() : []))
+    .then((raw: Array<{ file?: string; label?: string; mood?: string }>) =>
+      (Array.isArray(raw) ? raw : [])
+        .filter((t) => t && t.file)
+        .map((t) => ({ id: `track:${t.file}`, label: String(t.label || t.file), url: `${SERVER}/music/${t.file}`, mood: t.mood })))
+    .catch(() => []);
+  return tracksCache;
+}
 
 type CardSpec = {
   slug: string;
@@ -39,9 +71,12 @@ type CardSpec = {
   video?: boolean;
   scenes?: string[];
   narration?: string[];
+  hook?: string; // spoken opener over the headline card
+  question?: string; // spoken close that invites comments
   // 2-3 key points ("[LABEL] short fact") shown under the text where the card would look empty.
   points?: string[];
   photoQueries?: (string | null)[];
+  brollQueries?: string[]; // per scene: a generic stock-VIDEO subject for slides with no fitting photo
   clips?: boolean; // false = never use news clips for this card's beats (photos only)
   motion?: 'subtle' | 'dynamic' | 'minimal';
   sound?: VideoSound;
@@ -116,7 +151,7 @@ type PhotoSource = 'photoUrl' | 'justice' | 'article' | 'search' | 'fallback' | 
 type RenderReport = {
   slug: string;
   photo: { source: PhotoSource; query?: string; credit: string; url?: string };
-  beats: Array<{ query: string; kind: 'clip' | 'photo' | 'none'; credit?: string; url?: string; repeat?: boolean }>;
+  beats: Array<{ query: string; kind: 'clip' | 'photo' | 'broll' | 'none'; credit?: string; url?: string; repeat?: boolean }>;
   files: string[];
   errors: string[];
 };
@@ -335,6 +370,26 @@ async function run() {
             report.beats.push({ query, kind: 'photo', url: image.src });
           }
         }
+        // Moving pictures beat stills: a slide left without a fitting photo gets stock footage of what its
+        // line describes (brollQueries, e.g. "fire engine spraying water"), labelled as illustrative so
+        // nobody takes it for the event itself. The PC helper fetches it (the Pexels key stays local).
+        const sceneCount = (card.scenes ?? []).filter((scene) => scene.trim()).length;
+        const usedStock = new Set<string>();
+        for (let index = 0; index < Math.min(sceneCount, 6); index += 1) {
+          const query = (card.brollQueries?.[index] ?? '').trim();
+          if (beatPhotos[index] || !query) continue;
+          const line = [card.scenes?.[index], card.narration?.[index]].filter(Boolean).join(' — ');
+          const clip = await withTimeout(stockClip(query, line, usedStock), 90_000).catch(() => null);
+          if (!clip) {
+            log(`${card.slug}: no stock footage for "${query}" — text slide`);
+            continue;
+          }
+          beatPhotos[index] = clip;
+          const entry = report.beats.find((beat, i) => i === index);
+          if (entry) Object.assign(entry, { kind: 'broll', credit: clip.label, query });
+          else report.beats[index] = { query, kind: 'broll', credit: clip.label };
+          log(`${card.slug}: b-roll "${query}" (${clip.label})`, 'ok');
+        }
         const hasClips = beatPhotos.some(isBeatClip);
         log(`${card.slug}: beat media ready (${beatPhotos.filter(isBeatClip).length} clip(s), ${beatPhotos.filter((m) => m && !isBeatClip(m)).length} photo(s)) — exporting video…`);
         const videoStarted = performance.now();
@@ -345,8 +400,13 @@ async function run() {
             nextMark = Math.floor(p * 10) / 10 + 0.1;
           }
         };
+        // Music: the card's own track, else a real track that fits its mood, else voice only. Never the
+        // generated tone (viewers heard it as a hum under every video, Dec 2026).
+        const moodTrack = card.music ? null : trackForMood(card.sound, await serverTracks(), card.slug);
+        const musicUrl = card.music ? (/^https?:/.test(card.music) ? card.music : `${SERVER}/music/${card.music.split('/').pop()}`) : moodTrack?.url;
+        log(`${card.slug}: music ${musicUrl ? `"${card.music ?? moodTrack?.label}"` : 'none (voice only)'}`);
         try {
-          const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: card.sound, musicUrl: card.music ? (/^https?:/.test(card.music) ? card.music : `${SERVER}/music/${card.music.split('/').pop()}`) : undefined, voice: card.voice, voiceName: card.voiceName }, progress), hasClips ? 300_000 : 240_000); // a narrated ~50s video takes >90s to encode; clips also seek
+          const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: card.voice, voiceName: card.voiceName, hook: card.hook, question: card.question, requireVoice: true }, progress), hasClips ? 300_000 : 240_000); // a narrated ~50s video takes >90s to encode; clips also seek
           log(`${card.slug}: video encoded in ${Math.round((performance.now() - videoStarted) / 1000)}s`);
           await upload(`${card.slug}_9x16.${extension}`, blob);
           rendered += 1;

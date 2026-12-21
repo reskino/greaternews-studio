@@ -88,6 +88,28 @@ def parse_duration(value):
     return float(text[:-1]) * mult
 
 
+def plan_times(at, count, min_lead_s=5400, gap_s=2700, now=None):
+    """Unix times for `count` posts at Ghana (= UTC) clock times today, e.g. "07:30,08:15,09:00" — the
+    hours most Ghanaians are on Facebook. Never sooner than `min_lead_s` from now (the editor's review
+    time) and at least `gap_s` apart; posts beyond the list follow `gap_s` after the last one."""
+    from datetime import datetime, timedelta, timezone
+    now = now or time.time()
+    today = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    wanted = []
+    for part in str(at or "").split(","):
+        if ":" in part:
+            h, m = part.strip().split(":")[:2]
+            wanted.append(int((today + timedelta(hours=int(h), minutes=int(m))).timestamp()))
+    out = []
+    for i in range(count):
+        t = wanted[i] if i < len(wanted) else (out[-1] + gap_s if out else now + min_lead_s)
+        t = max(t, now + min_lead_s)
+        if out:
+            t = max(t, out[-1] + gap_s)
+        out.append(int(t))
+    return out
+
+
 def resolve_schedule(value):
     """Validate a scheduleAt value and return a future Unix timestamp.
 
@@ -368,6 +390,9 @@ def main():
     parser.add_argument("--all", action="store_true", help="post every pending item")
     parser.add_argument("--schedule", metavar="OFFSET", help="auto-schedule pending items (Facebook) starting this far ahead, e.g. +2h — they land in Facebook's scheduled queue for review before going live")
     parser.add_argument("--stagger", default="45m", help="gap between auto-scheduled items (default 45m)")
+    parser.add_argument("--at", metavar="HH:MM,...", help="schedule pending items at these Ghana clock times today "
+                        "(best-time slots), never sooner than --min-lead from now")
+    parser.add_argument("--min-lead", default="90m", help="with --at: the least review time before a post goes live")
     args = parser.parse_args()
 
     if args.check:
@@ -435,6 +460,8 @@ def main():
 
     schedule_base = int(time.time() + parse_duration(args.schedule)) if args.schedule else None
     stagger_sec = int(parse_duration(args.stagger)) if (schedule_base and args.stagger) else 0
+    planned = plan_times(args.at, len(to_post), parse_duration(args.min_lead), parse_duration(args.stagger or "45m")) \
+        if args.at else None
 
     for index, item in enumerate(to_post):
         platform = item["platform"]
@@ -442,6 +469,8 @@ def main():
         try:
             if item.get("scheduleAt"):
                 scheduled_ts = resolve_schedule(item["scheduleAt"])
+            elif planned:
+                scheduled_ts = planned[index]
             elif schedule_base:
                 scheduled_ts = schedule_base + index * stagger_sec
             if platform == "facebook":

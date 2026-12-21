@@ -58,7 +58,7 @@ When I say **"Run GreaterNews"** or **"Daily run"**, do the following:
    - ⚽ Sports — Ghana, African and world football, and other big global sport (1 story)
    - 🎭 Entertainment & culture — Ghana, Africa or global (optional, 1 story)
    - 📱 Tech/other trending (optional, 1 story)
-   - Never force a Ghana angle onto a world story. Say what it means for Ghana only when a source states a concrete link (prices, Ghanaians affected, a Ghana decision).
+   - Never force a Ghana angle onto a world story. Say what it means for Ghana only when a source states a concrete link (prices, Ghanaians affected, a Ghana decision) - and when there IS one, lead with it: it goes in the hook and the first lines of the post and the video, never only at the end.
 2. Give me a **story menu**: numbered list with a one-line summary + source + verification label for each.
 3. Wait for me to pick, OR if I said "auto," produce content for the top 5 automatically — skipping anything already in `posted_log.md`.
 
@@ -94,8 +94,9 @@ For every selected story, produce ALL of the following, clearly separated:
 - Ultra-short: headline + 2 lines + "Follow GreaterNews for more 📲"
 
 ### E. Short Video Script (TikTok/Reels/Shorts) — only when asked, or for the day's #1 story
-- 30–45 seconds, spoken-word format
-- Structure: **HOOK (0–3s)** → **STORY (3–38s)** → **CTA (38–45s)** ("Follow GreaterNews. News you can trust.")
+- 40–55 seconds, spoken-word format
+- Structure: **HOOK (0–3s)** → **STORY** → **QUESTION + CTA** (a question that invites comments, then "Follow GreaterNews. News you can trust.")
+- The hook is the most important line: what this means for Ghanaians when a source supports it, otherwise the most striking fact, or a line spoken straight to the viewer. Never the headline read aloud.
 - Write it the way a presenter would actually speak — short sentences, natural rhythm, no reading-the-article voice
 
 ### F. News Card Text (for the design team)

@@ -135,6 +135,9 @@ export default function CardDesigner({
   const [videoBeats, setVideoBeats] = useState(() => initialParam('beats', '').replace(/\s*\|\s*/g, '\n'));
   // Fuller spoken narration (one line per beat) — what the voice reads; slides stay short.
   const [videoNarration, setVideoNarration] = useState('');
+  // Spoken opener over the headline card, and the closing question that invites comments.
+  const [videoHook, setVideoHook] = useState('');
+  const [videoQuestion, setVideoQuestion] = useState('');
   // Per-beat photo subjects the drafter suggests + the loaded image for each beat.
   const [videoImageQueries, setVideoImageQueries] = useState<string[]>([]);
   // Per beat: a photo, a real news clip (BeatClip), or nothing.
@@ -145,7 +148,7 @@ export default function CardDesigner({
   const [loadingOptions, setLoadingOptions] = useState<number | null>(null);
   const [draftingBeats, setDraftingBeats] = useState(false);
   const [videoMotion, setVideoMotion] = useState<VideoMotion>('subtle');
-  const [videoSound, setVideoSound] = useState<string>('newsroom'); // a SOUND_LABELS key or a `track:<file>` id
+  const [videoSound, setVideoSound] = useState<string>('none'); // a SOUND_LABELS key or a `track:<file>` id (generated tones sounded like a hum: default voice only)
   const [musicTracks, setMusicTracks] = useState<MusicTrack[]>([]);
   const [videoVoice, setVideoVoice] = useState<VideoVoice>('none');
   const [groqVoiceName, setGroqVoiceName] = useState('hannah'); // Orpheus voice when videoVoice==='groq'
@@ -736,7 +739,7 @@ export default function CardDesigner({
     try {
       const { blob, extension } = await exportCardVideo(
         { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift, points: cardPoints() },
-        { scenes: videoBeats.split('\n').map((beat) => beat.trim()).filter(Boolean), narration: videoNarration.split('\n').map((line) => line.trim()).filter(Boolean), beatPhotos: beatImages, motion: videoMotion, sound: (isTrackId(videoSound) ? 'none' : (videoSound as VideoSound)), musicUrl: isTrackId(videoSound) ? (musicUrlFor(videoSound, musicTracks) ?? undefined) : undefined, voice: videoVoice, voiceName: videoVoice === 'groq' ? groqVoiceName : undefined },
+        { scenes: videoBeats.split('\n').map((beat) => beat.trim()).filter(Boolean), narration: videoNarration.split('\n').map((line) => line.trim()).filter(Boolean), beatPhotos: beatImages, motion: videoMotion, sound: (isTrackId(videoSound) ? 'none' : (videoSound as VideoSound)), musicUrl: isTrackId(videoSound) ? (musicUrlFor(videoSound, musicTracks) ?? undefined) : undefined, voice: videoVoice, voiceName: videoVoice === 'groq' ? groqVoiceName : undefined, hook: videoHook.trim() || undefined, question: videoQuestion.trim() || undefined },
         (progress) => setVideoProgress(progress),
       );
       const url = URL.createObjectURL(blob);
@@ -1420,6 +1423,28 @@ export default function CardDesigner({
                 placeholder={'Leave blank to speak the captions. Or click “draft from card” to get a fuller, flowing narration here — the slides stay short while the voice tells the whole story.'}
               />
             </label>
+            <label className="gn-field">
+              <span className="gn-label">
+                Opening line <span className="gn-hint">(spoken over the headline card — the most striking true fact; blank reads the headline)</span>
+              </span>
+              <input
+                className="gn-input"
+                value={videoHook}
+                onChange={(event) => setVideoHook(event.target.value)}
+                placeholder="e.g. Government workers, check your bank accounts today."
+              />
+            </label>
+            <label className="gn-field">
+              <span className="gn-label">
+                Closing question <span className="gn-hint">(said before the sign-off and shown on the last slide; blank asks “What do you think?”)</span>
+              </span>
+              <input
+                className="gn-input"
+                value={videoQuestion}
+                onChange={(event) => setVideoQuestion(event.target.value)}
+                placeholder="e.g. Has your salary arrived yet? Tell us in the comments."
+              />
+            </label>
           </Panel>
 
           <Panel icon="film" title="Pictures & sound">
@@ -1524,7 +1549,7 @@ export default function CardDesigner({
                   </button>
                 </span>
                 <select id="video-sound" className="gn-select" value={videoSound} onChange={(event) => { stopSoundPreview(); setVideoSound(event.target.value); }}>
-                  <optgroup label="Moods">
+                  <optgroup label="Generated tones">
                     {(Object.keys(SOUND_LABELS) as VideoSound[]).map((key) => (
                       <option key={key} value={key}>
                         {SOUND_LABELS[key]}

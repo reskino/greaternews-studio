@@ -236,11 +236,11 @@ def research_prompt(topic, length="auto"):
     """The Deep Dive research brief for the claude CLI -> (slug, prompt)."""
     slug = re.sub(r"[^a-z0-9]+", "-", topic.lower()).strip("-")[:40] or "deep-dive"
     # Each chapter is ~10-12s of voice, so the chapter count sets the running time.
-    short = ("5 to 7 chapters (about 60-90 seconds) that arc: hook, what/where, why it matters, why now, "
-             "the numbers, the local impact, what's next")
-    long_ = ("9 to 13 chapters (about 2-3 minutes) for a big, multi-part story: hook, background, the "
-             "key moments in order, who the players are, the numbers, reactions, the Ghana/Africa "
-             "impact, what's next")
+    short = ("5 to 7 chapters (about 60-90 seconds) that arc: hook, why it matters to Ghanaians (when a "
+             "source supports it), what/where, why now, the numbers, what's next")
+    long_ = ("9 to 13 chapters (about 2-3 minutes) for a big, multi-part story: hook, why it matters to "
+             "Ghanaians and Africans (when a source supports it), background, the key moments in order, "
+             "who the players are, the numbers, reactions, what's next")
     length_rule = {
         "short": f"Write {short}.",
         "long": f"Write {long_}. Only include facts your sources support - never pad to fill time.",
@@ -263,12 +263,18 @@ def research_prompt(topic, length="auto"):
         f'"cta":"Follow GreaterNews - news you can trust.","hashtags":["#GreaterNews","#Ghana","#Explainer"]}},'
         f'"chapters":[{{"say":"one spoken sentence ~18-26 words, facts only","visual":{{"type":"broll, still or clip",'
         f'"query":"a concrete Pexels/Google image subject"}}}}]}}. {length_rule} '
+        f"Chapter 1 is the hook and decides whether people keep watching: if the story touches Ghanaians "
+        f"(prices, the cedi, fuel, jobs, school, health, travel, Ghanaians abroad, cocoa or gold) and a source "
+        f"supports it, open with THAT effect; otherwise open with the most striking fact or speak to the "
+        f"viewer directly. Never save the Ghana impact for the end. "
         f"Keep every 'say' to ONE sentence of at most 26 words (the voice engine takes short lines). "
         f"Facts only from your sources. "
         f"Write numbers and dates in 'say' as WORDS (e.g. 'one-nil', 'June twenty-fourth') so the voice reads "
         f"them right; captions turn them into digits. 'still' queries are Google image searches that name the "
         f"real subject; 'broll' queries are generic Pexels stock-VIDEO searches that must literally show what "
         f"is said (never name a person or place in a broll query; use a still for anything specific). "
+        f"People watch moving pictures far more than photos: make at least TWO THIRDS of the chapters "
+        f"'clip' or 'broll', and use 'still' only for a specific person, document, map or place. "
         f"'clip' = REAL news footage of the event, used only when a free-to-reuse copy exists (public-domain "
         f"U.S. government video such as DVIDS military footage, VOA or the White House, or CC-licensed video "
         f"on Wikimedia Commons); otherwise the build shows a photo for that query. Use 'clip' for 1-3 "

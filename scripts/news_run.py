@@ -159,8 +159,43 @@ def port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py")
+
+
+def refresh_helper():
+    """The voice helper (port 5199) is started at logon and keeps running whatever code it had then, so
+    a fix made during the day never reached the runs (Dec 21: the evening run voiced with the morning's
+    copy). If its code changed since it started, restart it — detached, so it stays up for the studio."""
+    try:
+        import requests
+        health = requests.get("http://127.0.0.1:5199/health", timeout=3).json()
+    except Exception:
+        return
+    newest = max(os.path.getmtime(os.path.join(ROOT, "scripts", f)) for f in HELPER_CODE
+                 if os.path.exists(os.path.join(ROOT, "scripts", f)))
+    pid, started = health.get("pid"), health.get("started")
+    if not pid or (started and newest <= started):
+        return
+    log(f"voice helper is running old code (pid {pid}) - restarting it")
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    for _ in range(20):
+        if not port_open(5199):
+            break
+        time.sleep(0.25)
+    pyw = os.path.join(os.path.dirname(PY), "pythonw.exe")
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen([pyw if os.path.exists(pyw) else PY, os.path.join(ROOT, "scripts", "resolver.py")], cwd=ROOT,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                     creationflags=flags | NO_WINDOW, close_fds=True)
+    for _ in range(40):
+        if port_open(5199):
+            break
+        time.sleep(0.5)
+
+
 def render(label):
     resolver = None
+    refresh_helper()
     if not port_open(5199):  # local resolver = voiceover (TTS) + Claude script drafting for the renderer
         resolver = subprocess.Popen([PY, os.path.join(ROOT, "scripts", "resolver.py")], cwd=ROOT,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
@@ -244,9 +279,14 @@ def report_posts(items):
 # never too late to be useful, and a run cut off half-way RESUMES instead of researching/posting again.
 RUNS = os.path.join(CONTENT, ".runs")
 SLOTS = {  # scheduled start, and the latest time a catch-up still makes sense
-    "morning": {"from": (5, 0), "at": (6, 3), "until": (15, 0)},   # after 15:00 the evening run covers the day
-    "evening": {"from": (16, 30), "at": (17, 0), "until": (23, 0)},  # a 07:00 logon must not run it early
+    "morning": {"from": (4, 30), "at": (5, 20), "until": (15, 0)},   # after 15:00 the evening run covers the day
+    "evening": {"from": (15, 30), "at": (15, 50), "until": (23, 0)},  # a 07:00 logon must not run it early
 }
+
+# When the posts go live (Ghana time = GMT). Ghanaians are most on Facebook on the morning commute and in
+# the 18:00-20:00 evening peak (Dec 2026 research); the runs start early enough to leave the editor ~2h to
+# review. publish.py --at never schedules sooner than 90 minutes from now, so a late run still gets review.
+POST_TIMES = {"morning": "07:30,08:15,09:00", "evening": "18:00,18:45,19:30"}   # Deep Dives: 12:30 (deep_dive_auto)
 
 
 def done_marker(label):
@@ -395,7 +435,7 @@ def main():
                 log(traceback.format_exc())
         if queue_items(label) and not a.no_publish:
             code, out = run([PY, os.path.join(ROOT, "scripts", "publish.py"), "--date", label, "--all",
-                             "--schedule", "+2h", "--stagger", "45m"], timeout=1200)
+                             "--at", POST_TIMES[a.slot], "--min-lead", "90m", "--stagger", "45m"], timeout=1200)
             if "FAILED" in out or code != 0:
                 problems.append("Some posts failed to schedule: " + " ".join(
                     l for l in out.splitlines() if "FAILED" in l)[:300])

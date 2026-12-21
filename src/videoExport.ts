@@ -1,7 +1,8 @@
 import type { CardOptions } from './cardEngine';
 import { formatSizes } from './cardEngine';
 import { speakable } from './speakable';
-import { buildScenes, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle } from './videoScenes';
+import { pauseStarts, tokenMap } from './voiceTiming';
+import { buildScenes, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle, estimatedStarts } from './videoScenes';
 import type { BeatMedia, VideoScene } from './videoScenes';
 import { scheduleBed } from './videoAudio';
 import type { VideoSound } from './videoAudio';
@@ -26,6 +27,9 @@ export type VideoConfig = {
   musicUrl?: string; // a user-provided music track (overrides the synth bed when set)
   voice?: VideoVoice;
   voiceName?: string; // specific voice within the engine (e.g. a Groq/Orpheus voice)
+  hook?: string; // spoken opener over the headline card (blank: the voice reads the headline)
+  question?: string; // spoken close that invites comments (blank: "What do you think? Tell us in the comments.")
+  requireVoice?: boolean; // automatic renders: throw rather than make a silent video when the voice fails
 };
 
 type MotionSpec = { zoom: number; transition: 'crossfade' | 'slide' | 'cut'; transitionMs: number };
@@ -90,18 +94,39 @@ export function stripSignOff(line: string) {
     .trim();
 }
 
-// The spoken script: headline (hook) → the fuller narration if provided, otherwise the on-screen
-// beat lines (labels stripped) → close. Decoupling narration from the captions lets the voice tell
-// the whole story while the slides stay short and readable. The close is said exactly once.
-export function voiceoverText(headline: string, scenes: string[], narration?: string[]) {
-  const spoken = (narration && narration.length ? narration : scenes)
-    .map((line) => stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, '')))
-    .filter(Boolean);
-  return [headline.trim(), ...spoken]
-    .filter(Boolean)
-    .map((line) => line.replace(/[.!?]*\s*$/, ''))
-    .concat(SIGN_OFF)
-    .join('. ');
+// The spoken close before the sign-off: a question that invites comments.
+export const CLOSE_DEFAULT = 'What do you think? Tell us in the comments.';
+
+/** One spoken piece and the slide it plays over (index in buildScenes order: 0 = the opening card,
+ *  1..n = the beats, n+1 = the closing card; -1 = no matching slide). */
+export type VoicePiece = { slide: number; text: string };
+
+function sentence(line: string) {
+  const text = line.replace(/\s+/g, ' ').replace(/[\s,;:–—-]+$/, '').trim();
+  return !text || /[.!?…]["'”’)]*$/.test(text) ? text : `${text}.`;
+}
+
+export function closeLine(question?: string) {
+  return sentence(stripSignOff((question ?? '').trim()) || CLOSE_DEFAULT);
+}
+
+// The spoken script, one piece per slide: the hook (or the headline) over the opening card → each
+// narration line over its own slide (the on-screen beat lines when there's no narration) → a question
+// for the comments and the sign-off over the closing card. Decoupling narration from the captions lets
+// the voice tell the whole story while the slides stay short. The sign-off is said exactly once.
+export function voicePieces(headline: string, scenes: string[], narration?: string[], hook?: string, question?: string): VoicePiece[] {
+  const beats = scenes.map((beat) => beat.trim()).filter(Boolean).slice(0, 6).length; // as buildScenes
+  const lines = (narration && narration.length ? narration : scenes).map((line) => sentence(stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, ''))));
+  const aligned = beats > 0 && lines.length === beats;
+  const close = beats > 0 ? beats + 1 : 0;
+  const pieces: VoicePiece[] = [{ slide: 0, text: sentence(hook?.trim() || headline) }];
+  lines.forEach((line, i) => pieces.push({ slide: beats === 0 ? 0 : aligned ? i + 1 : -1, text: line }));
+  pieces.push({ slide: close, text: closeLine(question) }, { slide: close, text: SIGN_OFF });
+  return pieces.filter((piece) => piece.text);
+}
+
+export function voiceoverText(headline: string, scenes: string[], narration?: string[], hook?: string, question?: string) {
+  return voicePieces(headline, scenes, narration, hook, question).map((piece) => piece.text).join(' ');
 }
 
 // Roughly how long a line takes to say: its length, with digits counting extra because the voice
@@ -113,38 +138,89 @@ export function spokenWeight(line: string) {
 }
 
 // One word's share of its line's speaking time: its length, numbers longer, and a pause after
-// punctuation (so subtitles stay with the voice).
+// punctuation (used only when the voice's own timing isn't available).
 export function wordWeight(word: string) {
   const digits = (word.match(/\d/g) ?? []).length;
   const pause = /[.!?]$/.test(word) ? 6 : /[,;:]$/.test(word) ? 3 : 0;
   return word.length + 2 + digits * 6 + pause;
 }
 
-// Per-scene share of the voiceover, in scene order (hero, beats..., close). null when the scenes and
-// the spoken lines don't line up one-to-one (then the timeline scales evenly instead).
-export function sceneWeights(built: Array<{ kind: string }>, headline: string, scenes: string[], narration?: string[]) {
-  const lines = (narration && narration.length ? narration : scenes).map((line) => stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, '')));
-  const beats = built.filter((scene) => scene.kind !== 'hero' && scene.kind !== 'cta').length;
-  if (beats === 0 || beats !== lines.length) return null;
-  let beat = 0;
-  return built.map((scene) => {
-    if (scene.kind === 'hero') return spokenWeight(headline);
-    if (scene.kind === 'cta') return spokenWeight(SIGN_OFF);
-    return spokenWeight(lines[beat++] ?? '');
+// Per-slide share of the voiceover, by how long its pieces take to say. null when a piece has no slide
+// or a slide has no piece (then the timeline scales evenly instead).
+export function sceneWeights(slideCount: number, pieces: VoicePiece[]) {
+  if (pieces.some((piece) => piece.slide < 0 || piece.slide >= slideCount)) return null;
+  const weights = new Array(slideCount).fill(0);
+  pieces.forEach((piece) => {
+    weights[piece.slide] += spokenWeight(piece.text);
   });
+  return weights.every((w) => w > 0) ? weights : null;
 }
 
+type Voiceover = { buffer: AudioBuffer; starts: number[] | null };
+
 // Fetch narration and decode it to a 48k AudioBuffer. No live AudioContext needed — an
-// OfflineAudioContext decodes and resamples, which also works in headless renders.
-async function fetchVoiceover(voice: VideoVoice, text: string, voiceName?: string): Promise<AudioBuffer | null> {
+// OfflineAudioContext decodes and resamples, which also works in headless renders. The PC's voice
+// helper also sends when each word starts (X-Word-Times, ms), so captions follow the real voice.
+async function fetchVoiceover(voice: VideoVoice, text: string, voiceName?: string): Promise<Voiceover | null> {
   const nameParam = voiceName ? `&name=${encodeURIComponent(voiceName)}` : '';
-  const response = await fetch(`${TTS_URL}?voice=${voice}${nameParam}&text=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(60000) });
+  const response = await fetch(`${TTS_URL}?voice=${voice}${nameParam}&times=1&text=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(90000) });
   if (!response.ok) {
-    return null;
+    throw new Error(`voice ${response.status}: ${(await response.text().catch(() => '')).slice(0, 160)}`);
+  }
+  let starts: number[] | null = null;
+  try {
+    const parsed: unknown = JSON.parse(response.headers.get('X-Word-Times') ?? 'null');
+    if (Array.isArray(parsed) && parsed.every((n) => typeof n === 'number' && Number.isFinite(n))) starts = parsed as number[];
+  } catch {
+    starts = null;
   }
   const bytes = await response.arrayBuffer();
   const decodeCtx = new OfflineAudioContext(1, 1, AUDIO_SR);
-  return decodeCtx.decodeAudioData(bytes);
+  return { buffer: await decodeCtx.decodeAudioData(bytes), starts };
+}
+
+// The voice as the timeline needs it: the audio, the pieces it says, each piece's spoken words, and
+// when every spoken word starts (ms) — from the voice helper, else from the pauses in the audio.
+export type VoiceTrack = { buffer: AudioBuffer; pieces: VoicePiece[]; spoken: string[][]; starts: number[] | null };
+
+const LEAD_MS = 150; // a slide comes in just before its line is heard
+
+// Each slide on screen exactly while its own words are spoken, and its captions timed word by word.
+// false when there's no word timing (or it doesn't fit), so the caller falls back to estimates.
+function fitToVoice(built: VideoScene[], voice: VoiceTrack): boolean {
+  const { pieces, spoken, starts } = voice;
+  const total = spoken.reduce((n, words) => n + words.length, 0);
+  if (!starts || starts.length !== total || total === 0) return false;
+  if (pieces.some((piece) => piece.slide < 0 || piece.slide >= built.length)) return false;
+  const offsets: number[] = [];
+  let acc = 0;
+  spoken.forEach((words) => {
+    offsets.push(acc);
+    acc += words.length;
+  });
+  const firstPiece = built.map(() => -1);
+  pieces.forEach((piece, i) => {
+    if (firstPiece[piece.slide] < 0) firstPiece[piece.slide] = i;
+  });
+  if (firstPiece.some((i) => i < 0)) return false;
+  const slideStart = built.map((_, s) => (s === 0 ? 0 : Math.max(0, starts[offsets[firstPiece[s]]] - LEAD_MS)));
+  for (let s = 1; s < slideStart.length; s += 1) slideStart[s] = Math.max(slideStart[s], slideStart[s - 1] + 800);
+  const end = Math.max(voice.buffer.duration * 1000 + 900, slideStart[slideStart.length - 1] + 1800);
+  built.forEach((scene, s) => {
+    scene.durationMs = Math.round((s + 1 < built.length ? slideStart[s + 1] : end) - slideStart[s]);
+  });
+  pieces.forEach((piece, i) => {
+    const scene = built[piece.slide];
+    if (!scene.subRect) return; // the closing card shows its question in full instead
+    const words = piece.text.split(/\s+/).filter(Boolean);
+    const map = tokenMap(words, spoken[i]);
+    const sub = scene.subtitle ?? (scene.subtitle = { words: [], starts: [] });
+    words.forEach((word, k) => {
+      sub.words.push(word);
+      sub.starts.push(Math.max(0, starts[offsets[i] + (map[k] ?? 0)] - slideStart[piece.slide]));
+    });
+  });
+  return true;
 }
 
 // Draw a scene bitmap with a push-in zoom (p within scene) and an x offset (slide transitions).
@@ -184,9 +260,13 @@ function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: numbe
 }
 
 function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number, accent = '#f3c457') {
-  if (scene.overlay) drawBeat(ctx, scene, width, height, localMs, zoom, offsetX, accent);
-  else if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
+  if (scene.overlay) {
+    drawBeat(ctx, scene, width, height, localMs, zoom, offsetX, accent);
+    return;
+  }
+  if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
   else drawScene(ctx, scene.bitmap, width, height, localMs / scene.durationMs, zoom, offsetX);
+  drawSubtitle(ctx, scene, localMs, offsetX, accent); // the opening card, when the voice opens with a hook
 }
 
 // Clip frames advance at 15fps (each needs a seek) — smooth enough for footage, half the seeks.
@@ -230,41 +310,37 @@ type Timeline = {
 
 // Build the scene list, stretch it to the narration length, and produce a paint(elapsed) fn shared
 // by both encode paths. Keeps all the timing/transition logic in one place.
-function buildTimeline(options: CardOptions, config: VideoConfig, voiceBuffer: AudioBuffer | null): Timeline {
+function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTrack | null): Timeline {
   const { width, height } = formatSizes[options.format];
   const scenes = config.scenes ?? [];
-  const built = buildScenes(options, scenes, config.beatPhotos ?? []);
+  const built = buildScenes(options, scenes, config.beatPhotos ?? [], closeLine(config.question), Boolean(config.hook?.trim()));
   const style = MOTION[config.motion ?? 'subtle'];
 
-  // Fit the scenes to the narration. Each slide is on screen while ITS line is spoken (hero = the
-  // headline hook, beat i = narration line i, close = the sign-off), so pictures match the words.
-  // Never capped: the 2.8x cap used to cut every narration past ~71s off mid-sentence (Dec 2026).
-  if (voiceBuffer && built.length > 0) {
-    const voiceMs = voiceBuffer.duration * 1000 + 900;
-    const weights = sceneWeights(built, options.headline, scenes, config.narration);
+  // Fit the scenes to the narration: each slide is on screen while ITS line is spoken (opening card =
+  // the hook or headline, beat i = narration line i, closing card = the question + sign-off), timed
+  // from the voice itself so pictures and captions match the words. Never capped: a 2.8x cap used to
+  // cut every narration past ~71s off mid-sentence (Dec 2026).
+  if (voice && built.length > 0 && !fitToVoice(built, voice)) {
+    const voiceMs = voice.buffer.duration * 1000 + 900;
+    const weights = sceneWeights(built.length, voice.pieces);
     if (weights) {
       const sum = weights.reduce((a, b) => a + b, 0);
       built.forEach((scene, i) => {
         const floor = scene.kind === 'hero' ? 2200 : scene.kind === 'cta' ? 2400 : 2000;
         scene.durationMs = Math.max(floor, Math.round((voiceMs * weights[i]) / sum));
       });
+      // Captions without word timing: spread over each slide by word length.
+      voice.pieces.forEach((piece) => {
+        const scene = built[piece.slide];
+        if (!scene?.subRect) return;
+        const words = piece.text.split(/\s+/).filter(Boolean);
+        scene.subtitle = { words, starts: estimatedStarts(words.map(wordWeight), scene.durationMs) };
+      });
     } else {
       const currentTotal = built.reduce((total, scene) => total + scene.durationMs, 0);
       const scale = Math.max(0.6, voiceMs / currentTotal);
       built.forEach((scene) => {
         scene.durationMs = Math.round(scene.durationMs * scale);
-      });
-    }
-  }
-
-  // Live subtitles: each slide shows the words of its own narration line as they're spoken.
-  if (voiceBuffer && config.narration?.length) {
-    const lines = config.narration.map((line) => stripSignOff(line.replace(/^\s*\[[^\]]*\]\s*/, '')));
-    const beats = built.filter((scene) => scene.kind !== 'hero' && scene.kind !== 'cta');
-    if (lines.length === beats.length) {
-      beats.forEach((scene, i) => {
-        const words = lines[i].split(/\s+/).filter(Boolean);
-        scene.subtitle = { words, weights: words.map(wordWeight) };
       });
     }
   }
@@ -685,14 +761,30 @@ export async function exportCardVideo(
   const sound = config.sound ?? 'none';
   const voice = config.voice ?? 'none';
 
-  let voiceBuffer: AudioBuffer | null = null;
+  let track: VoiceTrack | null = null;
+  let voiceError = '';
   if (voice !== 'none') {
     try {
-      voiceBuffer = await fetchVoiceover(voice, speakable(voiceoverText(options.headline, scenes, config.narration)), config.voiceName);
-    } catch {
-      voiceBuffer = null;
+      const pieces = voicePieces(options.headline, scenes, config.narration, config.hook, config.question);
+      const spoken = pieces.map((piece) => speakable(piece.text).split(/\s+/).filter(Boolean));
+      const got = await fetchVoiceover(voice, spoken.map((words) => words.join(' ')).join(' '), config.voiceName);
+      if (got) {
+        voiceError = '';
+        const total = spoken.reduce((n, words) => n + words.length, 0);
+        const starts = got.starts && got.starts.length === total
+          ? got.starts
+          : pauseStarts(got.buffer.getChannelData(0), got.buffer.sampleRate, spoken);
+        track = { buffer: got.buffer, pieces, spoken, starts };
+      }
+    } catch (error) {
+      track = null;
+      voiceError = String(error);
     }
   }
+  // Automatic renders never ship a silent video (Dec 21: a rate-limited voice gave a 19 s, captionless
+  // video with no sound); the caller posts the card image instead. The studio still allows it.
+  if (config.requireVoice && voice !== 'none' && !track) throw new Error(`no voiceover — ${voiceError || 'voice failed'}`);
+  const voiceBuffer = track?.buffer ?? null;
 
   // Decode a user music track (if any) upfront — before the render context exists — mirroring the
   // voice path, so we never hold two audio contexts open at once.
@@ -701,7 +793,7 @@ export async function exportCardVideo(
     musicBuffer = await fetchMusic(config.musicUrl);
   }
 
-  const timeline = buildTimeline(options, config, voiceBuffer);
+  const timeline = buildTimeline(options, config, track);
 
   if (webCodecsSupported()) {
     try {

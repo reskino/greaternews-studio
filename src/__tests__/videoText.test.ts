@@ -28,7 +28,8 @@ describe('voiceover script', () => {
     ]);
     expect(text.match(/follow greaternews/gi)).toHaveLength(1);
     expect(text.match(/news you can trust/gi)).toHaveLength(1);
-    expect(text).toContain('GreaterNews will bring you that update. Follow GreaterNews. News you can trust.');
+    expect(text).toContain('GreaterNews will bring you that update. What do you think? Tell us in the comments. Follow GreaterNews. News you can trust.');
+    expect(text.endsWith('Follow GreaterNews. News you can trust.')).toBe(true);
     expect(text.startsWith('GNPC gets a new acting boss. President Mahama')).toBe(true);
   });
 

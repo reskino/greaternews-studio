@@ -119,7 +119,7 @@ def run(publish=True, log=print):
     except Exception as e:
         log(f"deep dive: supervisor check crashed ({e}) — posting with the build gate only")
     code, out = _run([PY, os.path.join(ROOT, "scripts", "publish.py"), "--date", f"deepdive_{slug}", "--all",
-                      "--schedule", "+150m"], timeout=1200)
+                      "--at", "12:30", "--min-lead", "90m"], timeout=1200)   # lunch break (news_run.DEEP_DIVE_TIME)
     try:
         item = json.load(open(os.path.join(ROOT, "content", f"queue_deepdive_{slug}.json"), encoding="utf-8"))["items"][0]
     except (OSError, ValueError, KeyError, IndexError):

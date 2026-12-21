@@ -21,9 +21,9 @@ from datetime import date
 
 USER = f"{os.environ.get('COMPUTERNAME', '')}\\{os.environ.get('USERNAME', 'Administrator')}".lstrip("\\")
 TASKS = [
-    ("GreaterNews Morning Run", "06:03:00", r"C:\GreaterNews\morning-run.cmd",
+    ("GreaterNews Morning Run", "05:20:00", r"C:\GreaterNews\morning-run.cmd",   # posts 07:30/08:15/09:00
      "GreaterNews morning news run: hot news -> cards/videos -> Facebook (2h review window) -> report."),
-    ("GreaterNews Evening Run", "17:00:00", r"C:\GreaterNews\evening-run.cmd",
+    ("GreaterNews Evening Run", "15:50:00", r"C:\GreaterNews\evening-run.cmd",   # posts 18:00/18:45/19:30
      "GreaterNews evening news run: stories since the morning -> Facebook (2h review window) -> report."),
 ]
 

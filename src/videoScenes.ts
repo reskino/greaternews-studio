@@ -47,8 +47,9 @@ export type VideoScene = {
   pieces?: ScenePiece[];
   /** Where this slide's live subtitles go (a band reserved at the bottom of the readable area). */
   subRect?: Rect;
-  /** The words spoken during this slide (filled in by the video timeline), shown as subtitles. */
-  subtitle?: { words: string[]; weights: number[] };
+  /** The words spoken during this slide and when each starts (ms into the slide), filled in by the
+   *  video timeline from the voice itself, shown as subtitles. */
+  subtitle?: { words: string[]; starts: number[] };
 };
 
 export function isBeatClip(media: BeatMedia | undefined): media is BeatClip {
@@ -432,19 +433,28 @@ export function subtitleChunks(words: string[]): number[][] {
   return chunks;
 }
 
-/** Which word is being spoken `localMs` into the slide (the voice is spread by each word's weight). */
-export function wordAt(weights: number[], durationMs: number, localMs: number) {
+/** Which word is being spoken `localMs` into the slide: the last one that has started. */
+export function wordAt(starts: number[], localMs: number) {
+  let current = 0;
+  for (let i = 0; i < starts.length; i += 1) {
+    if (starts[i] <= localMs) current = i;
+    else break;
+  }
+  return current;
+}
+
+/** Start times (ms) for words when the voice gave none: spread over the slide by each word's weight. */
+export function estimatedStarts(weights: number[], durationMs: number) {
   const lead = 120;
   const tail = Math.min(500, durationMs * 0.08);
   const span = Math.max(1, durationMs - lead - tail);
   const total = weights.reduce((a, b) => a + b, 0) || 1;
-  let t = (localMs - lead) / span;
-  if (t < 0) return 0;
-  for (let i = 0; i < weights.length; i += 1) {
-    t -= weights[i] / total;
-    if (t < 0) return i;
-  }
-  return weights.length - 1;
+  let acc = 0;
+  return weights.map((w) => {
+    const start = Math.round(lead + (span * acc) / total);
+    acc += w;
+    return start;
+  });
 }
 
 /** Deep Dive-style captions: the current word group in bold capitals on a dark pill, the word being
@@ -453,7 +463,7 @@ export function drawSubtitle(ctx: CanvasRenderingContext2D, scene: VideoScene, l
   const sub = scene.subtitle;
   const rect = scene.subRect;
   if (!sub || !rect || sub.words.length === 0) return;
-  const current = wordAt(sub.weights, scene.durationMs, localMs);
+  const current = wordAt(sub.starts, localMs);
   const chunk = subtitleChunks(sub.words).find((c) => c.includes(current)) ?? [];
   if (chunk.length === 0) return;
   const words = chunk.map((i) => sub.words[i].toUpperCase());
@@ -537,9 +547,33 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, scene: VideoScene, he
 
 // ---- closing card ------------------------------------------------------------------------------
 
-// Closing card: brand mark + follow call-to-action + source line. (The fixed logo fades out here,
-// so this big mark is still the only one on screen.)
-function renderCta(options: CardOptions, width: number, height: number) {
+function wrapLines(ctx: Ctx, text: string, maxWidth: number) {
+  const lines: string[] = [];
+  let line = '';
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && ctx.measureText(next).width > maxWidth) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = next;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+/** The question part of the spoken close ("Should Ghana ...? Tell us in the comments." -> the question). */
+export function closeQuestion(close?: string) {
+  const text = (close ?? '').trim();
+  const question = text.match(/^[^?]*\?/)?.[0]?.trim();
+  return question || text;
+}
+
+// Closing card: the comment question (what the voice just asked) with Comment · Share · Follow, then
+// the brand mark + follow call + source line. (The fixed logo fades out here, so this big mark is
+// still the only one on screen.)
+function renderCta(options: CardOptions, width: number, height: number, close?: string) {
   const canvas = makeCanvas(width, height);
   const ctx = canvas.getContext('2d') as Ctx;
   ctx.fillStyle = BG;
@@ -550,45 +584,100 @@ function renderCta(options: CardOptions, width: number, height: number) {
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, width, height);
 
-  const size = Math.round(width * 0.2);
+  const tall = isTall(width, height);
+  const ask = closeQuestion(close);
+  ctx.textAlign = 'center';
+  let y = Math.round(height * 0.28);
+  if (ask) {
+    y = Math.round(height * (tall ? 0.15 : 0.08));
+    const chipFont = Math.round(width * 0.03);
+    ctx.font = `800 ${chipFont}px ${FONT_STACK}`;
+    const label = 'YOUR VIEW';
+    const chipW = ctx.measureText(label).width + chipFont * 1.6;
+    const chipH = Math.round(chipFont * 1.9);
+    roundRect(ctx, (width - chipW) / 2, y, chipW, chipH, chipH / 2);
+    ctx.fillStyle = options.accent;
+    ctx.fill();
+    ctx.fillStyle = '#111111';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, width / 2, y + chipH / 2 + 1);
+    y += chipH + Math.round(height * 0.022);
+
+    const maxW = width * 0.84;
+    let font = Math.round(width * 0.07);
+    ctx.font = `800 ${font}px ${FONT_STACK}`;
+    let lines = wrapLines(ctx, ask, maxW);
+    while (lines.length > 4 && font > width * 0.045) {
+      font -= 2;
+      ctx.font = `800 ${font}px ${FONT_STACK}`;
+      lines = wrapLines(ctx, ask, maxW);
+    }
+    const lineH = Math.round(font * 1.2);
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'top';
+    lines.slice(0, 5).forEach((line, i) => ctx.fillText(line, width / 2, y + i * lineH, maxW));
+    y += Math.min(lines.length, 5) * lineH + Math.round(height * 0.024);
+
+    const actFont = Math.round(width * 0.034);
+    ctx.font = `800 ${actFont}px ${FONT_STACK}`;
+    ctx.fillStyle = options.accent;
+    ctx.fillText('COMMENT  ·  SHARE  ·  FOLLOW', width / 2, y);
+    y += actFont + Math.round(height * (tall ? 0.05 : 0.035));
+  }
+
+  const size = Math.round(width * (ask ? 0.15 : 0.2));
   const bx = (width - size) / 2;
-  const by = Math.round(height * 0.28);
-  drawLogoMark(ctx, bx, by, size, options.logo, 'rgba(255, 255, 255, 0.05)', Math.max(3, Math.round(width * 0.005)));
+  drawLogoMark(ctx, bx, y, size, options.logo, 'rgba(255, 255, 255, 0.05)', Math.max(3, Math.round(width * 0.005)));
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.fillStyle = '#ffffff';
-  ctx.font = `800 ${Math.round(width * 0.072)}px ${FONT_STACK}`;
-  ctx.fillText('Follow GreaterNews', width / 2, by + size + Math.round(height * 0.03));
+  const followFont = Math.round(width * (ask ? 0.064 : 0.072));
+  ctx.font = `800 ${followFont}px ${FONT_STACK}`;
+  const followY = y + size + Math.round(height * 0.025);
+  ctx.fillText('Follow GreaterNews', width / 2, followY);
 
   ctx.fillStyle = options.accent;
-  ctx.font = `700 ${Math.round(width * 0.045)}px ${FONT_STACK}`;
-  ctx.fillText('News You Can Trust', width / 2, by + size + Math.round(height * 0.1));
+  const tagFont = Math.round(width * 0.045);
+  ctx.font = `700 ${tagFont}px ${FONT_STACK}`;
+  const tagY = followY + Math.round(followFont * 1.35);
+  ctx.fillText('News You Can Trust', width / 2, tagY);
 
   const source = options.footer.trim();
   if (source) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
     ctx.font = `500 ${Math.round(width * 0.024)}px ${FONT_STACK}`;
-    const y = isTall(width, height) ? height - Math.round(height * 0.36) : height - Math.round(height * 0.08);
-    ctx.fillText(source.length > 70 ? `${source.slice(0, 69)}…` : source, width / 2, Math.max(y, by + size + Math.round(height * 0.17)));
+    const base = tall ? height - Math.round(height * 0.36) : height - Math.round(height * 0.08);
+    ctx.fillText(source.length > 70 ? `${source.slice(0, 69)}…` : source, width / 2, Math.max(base, tagY + tagFont + Math.round(height * 0.04)));
   }
   return canvas;
+}
+
+// Opening card captions (only when the voice opens with a hook rather than reading the headline):
+// over the lower part of the card's photo, where no card text is. Templates whose photo is short, or a
+// card nudged so its photo shrinks, get none.
+function heroSubRect(options: CardOptions, width: number, height: number): Rect | undefined {
+  if (!isTall(width, height) || options.template === 'recap' || options.template === 'post') return undefined;
+  if ((options.headlineShift ?? 0) > 0.2) return undefined;
+  const side = safeZone(width, height).side;
+  const subH = Math.round(width * 0.16);
+  return { x: side, y: Math.round(height * 0.36 - subH / 2), w: width - side * 2, h: subH };
 }
 
 // Build the full scene list. No beats → a single hero scene.
 // beatPhotos supplies a per-beat image OR news clip (index-aligned to the beats); each beat falls
 // back to the card's main photo, then to the brand background, so a partial list still works.
-export function buildScenes(options: CardOptions, beats: string[], beatPhotos: BeatMedia[] = []): VideoScene[] {
+export function buildScenes(options: CardOptions, beats: string[], beatPhotos: BeatMedia[] = [], close?: string, heroCaptions = false): VideoScene[] {
   const { width, height } = formatSizes[options.format];
   const hero = makeCanvas(width, height);
   drawCard(hero, { ...options, brandMarks: false }); // the video's one logo is drawn on top
 
   const clean = beats.map((beat) => beat.trim()).filter(Boolean).slice(0, 6);
   if (clean.length === 0) {
-    return [{ bitmap: hero, durationMs: 7000, kind: 'hero' }];
+    return [{ bitmap: hero, durationMs: 7000, kind: 'hero', subRect: heroCaptions ? heroSubRect(options, width, height) : undefined }];
   }
 
-  const scenes: VideoScene[] = [{ bitmap: hero, durationMs: 3500, kind: 'hero' }];
+  const scenes: VideoScene[] = [{ bitmap: hero, durationMs: 3500, kind: 'hero', subRect: heroCaptions ? heroSubRect(options, width, height) : undefined }];
   // A beat with no media of its own may show the card's main photo ONCE; after that it is a text
   // slide over the blurred main photo. (Before Dec 2026 every such beat re-used the main photo, so
   // one picture could fill four slides of the same video.)
@@ -599,6 +688,6 @@ export function buildScenes(options: CardOptions, beats: string[], beatPhotos: B
     if (allowMain) mainPhotoUsed = true;
     scenes.push(renderBeat(options, beat, index, clean.length, own, width, height, allowMain));
   });
-  scenes.push({ bitmap: renderCta(options, width, height), durationMs: 2600, kind: 'cta' });
+  scenes.push({ bitmap: renderCta(options, width, height, close), durationMs: 2600, kind: 'cta' });
   return scenes;
 }

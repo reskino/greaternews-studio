@@ -180,6 +180,150 @@ def heard_coverage(audio, script, keys, filename="chunk.wav", mime="audio/wav"):
     return 1.0 if heard is None else coverage(script, heard)
 
 
+# ---- word timing: captions that follow the voice ----------------------------------------------
+
+def _key(word):
+    return re.sub(r"[^a-z0-9]", "", word.lower())
+
+
+def transcribe_words(audio, keys, filename="voice.wav", mime="audio/wav"):
+    """Speech-to-text with each word's start time (Groq whisper): [(word, seconds)], or None."""
+    import requests
+    for key in keys[:2]:
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", timeout=120,
+                              headers={"Authorization": f"Bearer {key}"},
+                              files={"file": (filename, audio, mime)},
+                              data=[("model", "whisper-large-v3-turbo"), ("response_format", "verbose_json"),
+                                    ("language", "en"), ("timestamp_granularities[]", "word")])
+        except requests.RequestException:
+            continue
+        if not r.ok:
+            continue
+        try:
+            words = r.json().get("words") or []
+        except ValueError:
+            continue
+        out = [(str(w.get("word", "")).strip(), float(w.get("start") or 0)) for w in words]
+        return [(w, t) for w, t in out if w]
+    return None
+
+
+def token_map(src, dst):
+    """For each script word, the index of the spoken word where it starts. speakable() turns one
+    word into several ("$90.62" -> "ninety dollars sixty-two cents"): equal words anchor, and a
+    changed word takes the spoken run up to the next anchor."""
+    out, i, j, n, m = [], 0, 0, len(src), len(dst)
+    if not m:
+        return [0] * n
+    while i < n:
+        if j >= m:
+            out.append(m - 1)
+            i += 1
+            continue
+        if src[i].lower() == dst[j].lower() or (_key(src[i]) and _key(src[i]) == _key(dst[j])):
+            out.append(j)
+            i, j = i + 1, j + 1
+            continue
+        found = None
+        for k in range(i + 1, min(n, i + 6)):
+            kk = _key(src[k])
+            if not kk:
+                continue
+            for jj in range(j, min(m, j + 30)):
+                if _key(dst[jj]) == kk:
+                    found = (k, jj)
+                    break
+            if found:
+                break
+        if not found:   # nothing lines up again: spread the rest evenly
+            for r in range(i, n):
+                out.append(min(m - 1, j + (r - i) * (m - j) // (n - i)))
+            break
+        k, jj = found
+        for r in range(i, k):
+            out.append(j + (r - i) * (jj - j) // (k - i))
+        i, j = k, jj
+    return out
+
+
+def align_starts(tokens, heard):
+    """Start time (s) of each spoken token, from speech-to-text word times. Words are matched in
+    order (close spellings count: names come back spelled differently); the rest are spread between
+    their matched neighbours by length. None when under half of them match."""
+    import difflib
+    a = [_key(t) for t in tokens]
+    b = [_key(w) for w, _ in heard]
+    n, m = len(a), len(b)
+    if not n or not m:
+        return None
+
+    def sim(x, y):
+        if not x or not y:
+            return 0.0
+        return 1.0 if x == y else difflib.SequenceMatcher(None, x, y).ratio()
+
+    gap = -0.4
+    score = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        score[i][0] = gap * i
+    for j in range(1, m + 1):
+        score[0][j] = gap * j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            s = sim(a[i - 1], b[j - 1])
+            score[i][j] = max(score[i - 1][j - 1] + (2 * s - 1 if s >= 0.6 else -1.0),
+                              score[i - 1][j] + gap, score[i][j - 1] + gap)
+    anchors, i, j = [], n, m
+    while i > 0 and j > 0:
+        s = sim(a[i - 1], b[j - 1])
+        if score[i][j] == score[i - 1][j - 1] + (2 * s - 1 if s >= 0.6 else -1.0):
+            if s >= 0.72:
+                anchors.append((i - 1, heard[j - 1][1]))
+            i, j = i - 1, j - 1
+        elif score[i][j] == score[i - 1][j] + gap:
+            i -= 1
+        else:
+            j -= 1
+    anchors.reverse()
+    clean = []
+    for idx, t in anchors:   # times must only go forward
+        if not clean or t >= clean[-1][1]:
+            clean.append((idx, t))
+    if len(clean) < max(2, n * 0.5):
+        return None
+    weights = [len(_key(t)) + 2 for t in tokens]
+    (i0, t0), (i1, t1) = clean[0], clean[-1]
+    rate = (t1 - t0) / max(1, sum(weights[i0:i1])) if i1 > i0 else 0.06
+    starts = [0.0] * n
+    for idx, t in clean:
+        starts[idx] = t
+    for k in range(i0 - 1, -1, -1):
+        starts[k] = max(0.0, starts[k + 1] - weights[k] * rate)
+    for (ia, ta), (ib, tb) in zip(clean, clean[1:]):
+        span, acc = sum(weights[ia:ib]) or 1, 0
+        for k in range(ia + 1, ib):
+            acc += weights[k - 1]
+            starts[k] = ta + (tb - ta) * acc / span
+    for k in range(i1 + 1, n):
+        starts[k] = starts[k - 1] + weights[k - 1] * rate
+    return starts
+
+
+def word_starts(audio, text, keys, filename="voice.wav", mime="audio/wav"):
+    """When each word of `text` starts in its voiced audio (the voice said speakable(text)), in
+    seconds, from speech-to-text. None when it can't be worked out."""
+    heard = transcribe_words(audio, keys, filename, mime)
+    if not heard:
+        return None
+    expanded = [(piece, t) for w, t in heard for piece in speakable(w).split()]
+    spoken = speakable(text).split()
+    starts = align_starts(spoken, expanded)
+    if starts is None:
+        return None
+    return [starts[j] for j in token_map(text.split(), spoken)]
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -204,4 +348,11 @@ if __name__ == "__main__":
         ok = got == want
         bad += not ok
         print(("ok  " if ok else "FAIL"), given, "->", got)
+    src = "Brent settled at $90.62 on December 18 after 1 January".split()
+    dst = speakable(" ".join(src)).split()
+    got = [dst[j] for j in token_map(src, dst)]
+    want = ["Brent", "settled", "at", "ninety", "on", "December", "eighteenth", "after", "the", "January"]
+    ok = got == want
+    bad += not ok
+    print(("ok  " if ok else "FAIL"), "token_map ->", got)
     print("all ok" if not bad else f"{bad} failed")

@@ -33,7 +33,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from speakable import heard_coverage, speakable  # noqa: E402  numbers spelled out for the voice + spoken-words check
+from speakable import heard_coverage, speakable, word_starts  # noqa: E402  numbers spelled out for the voice + spoken-words check
 
 SECRETS = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))
 OUT_DIR = os.path.join(ROOT, "content", "deep-dive")
@@ -204,7 +204,28 @@ def synthesize(text, path, voice, groq_voice=None):
     except Exception as e:
         print(f"  (Groq voice unavailable: {str(e)[:70]} -> offline Windows voice)")
         windows_tts(text, path)
-    return approx_words(text, duration(path))
+        return approx_words(text, duration(path))
+    return heard_words(text, path) or approx_words(text, duration(path))
+
+
+def heard_words(text, path):
+    """Each word's real timing in the Groq voice (speech-to-text), so the captions follow it exactly.
+    None when it can't be worked out (the estimate is used then)."""
+    keys = [k for k in (SECRETS["groq"].get("api_keys") or [SECRETS["groq"].get("api_key")]) if k]
+    try:
+        starts = word_starts(open(path, "rb").read(), text, keys, "voice.wav", "audio/wav")
+    except Exception as e:
+        print(f"    (word timing unavailable: {str(e)[:60]} - estimating)")
+        return None
+    if not starts:
+        return None
+    total = duration(path)
+    words = text.split()
+    out = []
+    for i, (w, start) in enumerate(zip(words, starts)):
+        end = starts[i + 1] if i + 1 < len(starts) else max(start + 0.3, total - 0.2)
+        out.append((w, start, max(start + 0.05, end)))
+    return out
 
 
 def words_from_alignment(chars, starts, ends):
@@ -610,18 +631,15 @@ def _broll_search_query(q):
     return re.sub(r"\bfootball\b", "soccer", q, flags=re.I)
 
 
-def pexels_video(q, path):
-    """Pick the clip whose description (the pexels.com URL slug) best matches the query, in Pexels'
-    own rank order on ties. Clips that don't match enough are refused (the caller falls back to a
-    still) — a loosely related clip under specific narration misleads viewers. Downloads ~1080p,
-    not 4K. (Previously this took the highest-resolution clip of all results, regardless of match.)"""
+def pexels_candidates(q, per_page=15):
+    """Pexels' portrait clips for a query, in Pexels' rank order: [{"slug", "link"}] where slug is the
+    clip's description from its pexels.com URL ("a-person-getting-a-water-hose-from-a-fire-truck")
+    and link a ~1080p file (not 4K). American-football clips are refused unless asked for."""
     r = requests.get("https://api.pexels.com/videos/search", headers={"Authorization": SECRETS["pexels"]["api_key"]},
-                     params={"query": _broll_search_query(q), "per_page": 12, "orientation": "portrait",
+                     params={"query": _broll_search_query(q), "per_page": per_page, "orientation": "portrait",
                              "size": "medium"}, timeout=30)
-    want = _stems(q)
     refuse = _NOT_OUR_FOOTBALL - set(re.findall(r"[a-z]+", q.lower()))
-    need = max(1, -(-len(want) // 3))                      # match at least a third of the query's words
-    best = None
+    out = []
     for v in r.json().get("videos", []):
         files = [f for f in v.get("video_files", [])
                  if f.get("file_type") == "video/mp4" and (f.get("height") or 0) >= (f.get("width") or 0)
@@ -631,11 +649,26 @@ def pexels_video(q, path):
         slug = (v.get("url") or "").rstrip("/").rsplit("/", 1)[-1]
         if refuse & set(slug.split("-")):
             continue
-        score = len(want & _stems(slug))
+        fits = [f for f in files if f["height"] <= 1920]
+        pick = max(fits, key=lambda f: f["height"]) if fits else min(files, key=lambda f: f["height"])
+        out.append({"slug": slug, "link": pick["link"]})
+    return out
+
+
+def pexels_video(q, path):
+    """Pick the clip whose description (the pexels.com URL slug) best matches the query, in Pexels'
+    own rank order on ties. Clips that don't match enough are refused (the caller falls back to a
+    still) — a loosely related clip under specific narration misleads viewers. Downloads ~1080p,
+    not 4K. (Previously this took the highest-resolution clip of all results, regardless of match.)
+    News-video b-roll doesn't use this word match: resolver.stock_clip has a model judge the
+    descriptions (word matching took incense smoke for "burning building smoke")."""
+    want = _stems(q)
+    need = max(1, -(-len(want) // 3))                      # match at least a third of the query's words
+    best = None
+    for c in pexels_candidates(q, per_page=12):
+        score = len(want & _stems(c["slug"]))
         if score >= need and (best is None or score > best[0]):
-            fits = [f for f in files if f["height"] <= 1920]
-            pick = max(fits, key=lambda f: f["height"]) if fits else min(files, key=lambda f: f["height"])
-            best = (score, pick["link"], slug)
+            best = (score, c["link"], c["slug"])
     if not best:
         return False
     open(path, "wb").write(requests.get(best[1], timeout=180).content)
@@ -989,6 +1022,25 @@ def concat_reencode(segments, out):
                   "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", out])
 
 
+def real_track(music, mood, seed=""):
+    """A real music file from public/music/ for the bed. 'generated' (the old synthesized pad, which
+    viewers heard as a hum) now means: a track whose tracks.json mood fits, else no music at all."""
+    if music and music != "generated":
+        return music if os.path.exists(os.path.join(ROOT, "public", "music", music)) else None
+    try:
+        tracks = json.load(open(os.path.join(ROOT, "public", "music", "tracks.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    family = {"documentary": ["documentary", "newsroom", "calm"], "newsroom": ["newsroom", "documentary"],
+              "calm": ["calm", "documentary"], "uplift": ["uplift", "afro", "anthem"]}.get(mood, [mood])
+    for want in family:
+        fits = [t["file"] for t in tracks if isinstance(t, dict) and t.get("file") and
+                str(t.get("mood", "")).lower() == want and os.path.exists(os.path.join(ROOT, "public", "music", t["file"]))]
+        if fits:
+            return fits[sum(map(ord, seed + mood)) % len(fits)]   # stories vary the track
+    return None
+
+
 def add_music(video_in, out_path, music):
     """Mix a bed under the voice. music='generated' synthesizes a calm pad; otherwise it's a file
     name in public/music/. Bed is low + faded so narration stays clear."""
@@ -1129,7 +1181,8 @@ def build(spec):
     segments.append(still_segment(end_png, END_SECS, os.path.join(work, "seg_end.mp4"), zoom=0.02))
 
     out = os.path.join(OUT_DIR, f"{slug}_9x16.mp4")
-    music = spec.get("music")
+    music = real_track(spec.get("music"), spec.get("mood") or "documentary", slug)
+    print(f"  music: {music or 'none (voice only)'}")
     if music:
         concat_tmp = os.path.join(work, "concat.mp4")
         concat_reencode(segments, concat_tmp)

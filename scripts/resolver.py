@@ -29,7 +29,7 @@ from claude_client import MODEL, claude_json  # Claude first (Opus 5.5, official
 from claude_client import api_key as claude_api_key
 from claude_client import ClaudeUnavailable, claude_research
 from groq_client import GroqUnavailable, groq_json, groq_research  # the fallback provider
-from speakable import heard_coverage, speakable  # numbers spelled out + spoken-words check
+from speakable import heard_coverage, speakable, word_starts  # numbers spelled out + spoken-words check
 
 # Windows consoles default to cp1252, which can't print some characters.
 if hasattr(sys.stdout, "reconfigure"):
@@ -281,13 +281,35 @@ def _groq_tts_checked(chunk, keys, model, voice):
     return best
 
 
+TTS_CACHE = os.path.join(ROOT, "content", ".cache", "tts")
+
+
+def _groq_tts_cached(chunk, keys, model, voice):
+    """A checked line from disk when it was voiced before. Groq's voice allowance is small (about
+    3.6K tokens a day per key) and a narration is voiced line by line: when a late line hit the limit,
+    the lines already voiced were thrown away and paid for again on every retry (Dec 21)."""
+    import hashlib
+    os.makedirs(TTS_CACHE, exist_ok=True)
+    path = os.path.join(TTS_CACHE, hashlib.sha1(f"{model}|{voice}|{chunk}".encode("utf-8")).hexdigest()[:20] + ".wav")
+    if os.path.exists(path) and os.path.getsize(path) > 1000:
+        return open(path, "rb").read()
+    wav = _groq_tts_checked(chunk, keys, model, voice)
+    open(path, "wb").write(wav)
+    cutoff = time.time() - 3 * 86400          # keep three days of lines
+    for name in os.listdir(TTS_CACHE):
+        f = os.path.join(TTS_CACHE, name)
+        if os.path.getmtime(f) < cutoff:
+            os.remove(f)
+    return wav
+
+
 def groq_tts(text, key, model, voice):
     """Narration -> one WAV: voiced line by line (all Groq keys, rate-limit aware), each line checked
     against its script, and joined."""
     keys = [key] + [k for k in (load_secrets_dict().get("groq", {}).get("api_keys") or []) if k and k != key]
     frames, params = [], None
     for chunk in _tts_chunks(text):
-        with wave.open(io.BytesIO(_groq_tts_checked(chunk, keys, model, voice))) as w:
+        with wave.open(io.BytesIO(_groq_tts_cached(chunk, keys, model, voice))) as w:
             if params is None:
                 params = w.getparams()
             frames.append(w.readframes(w.getnframes()))
@@ -325,6 +347,121 @@ def synthesize(text, voice, name=""):
     if not key:
         return None, None, "no google_tts.api_key in secrets.json"
     return google_tts(text, key, conf.get("voice") or DEFAULT_GOOGLE_VOICE), "audio/mpeg", None
+
+
+STARTED = time.time()   # /health reports it, so a run can tell this helper is running old code
+
+
+STOCK_DIR = os.path.join(ROOT, "content", ".cache", "stock")
+
+
+STOCK_JUDGE_SYSTEM = """You pick stock footage for one slide of a short news video. You get what the
+slide should show, the line the narrator says over it, and numbered stock clips described by their
+titles. Pick the clip that LITERALLY shows the slide's subject, so a viewer sees what the narrator is
+talking about (e.g. for a mall fire: a building on fire, a fire truck, firefighters with hoses).
+Refuse (pick -1) when every clip is only loosely related: incense smoke or a campfire for a burning
+building, a festival bonfire, a car wash for a fire hose, a person posing, anything recognisably
+foreign (a US/European police car, an American flag, snow) for an African story, anything happy or
+playful for a tragedy. -1 is always better than a misleading clip. Reply as JSON."""
+STOCK_JUDGE_SCHEMA = {"type": "object", "additionalProperties": False,
+                      "properties": {"pick": {"type": "integer"}, "why": {"type": "string"}},
+                      "required": ["pick", "why"]}
+
+
+def judge_stock(query, line, candidates):
+    """Index of the candidate clip that literally shows `query` (over `line`), or -1 for none."""
+    if not candidates:
+        return -1
+    listing = "\n".join(f"{i}. {c['slug'].rsplit('-', 1)[0].replace('-', ' ')}" for i, c in enumerate(candidates))
+    user = f"Slide should show: {query}\nNarrator's line: {line or '(not given)'}\n\nClips:\n{listing}"
+    try:
+        data = claude_json(STOCK_JUDGE_SYSTEM, user, STOCK_JUDGE_SCHEMA, max_tokens=300, effort="low", timeout=30)
+    except ClaudeUnavailable:
+        try:
+            data = groq_json(STOCK_JUDGE_SYSTEM, user, STOCK_JUDGE_SCHEMA, max_tokens=300, patience=60)
+        except GroqUnavailable:
+            return -1
+    pick = data.get("pick", -1)
+    print(f"stock judge {query!r}: {pick} ({data.get('why', '')[:120]})", file=sys.stderr)
+    return pick if isinstance(pick, int) and 0 <= pick < len(candidates) else -1
+
+
+def _pexels_id(slug):
+    tail = slug.rsplit("-", 1)[-1]
+    return tail if tail.isdigit() else hashlib_name(slug)
+
+
+def hashlib_name(text):
+    import hashlib
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def stock_clip(query, line="", exclude=()):
+    """A Pexels stock-video clip for a generic b-roll subject ("fire engine spraying water"), downloaded
+    once into content/.cache/stock and served from this helper (the Pexels key stays on this PC).
+    A model judges Pexels' clip descriptions against the slide and refuses loose matches. `exclude`:
+    Pexels ids this video already uses (no clip twice in one video). Returns (file name, id) or None."""
+    import subprocess
+    os.makedirs(STOCK_DIR, exist_ok=True)
+    index_path = os.path.join(STOCK_DIR, "index.json")
+    try:
+        index = json.load(open(index_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    key = hashlib_name(f"{query.lower().strip()}|{line.strip()}")
+    known = index.get(key)
+    if known and known not in exclude and os.path.exists(os.path.join(STOCK_DIR, f"px{known}-s15.mp4")):
+        return f"px{known}-s15.mp4", known
+    import deep_dive_build   # its pexels_candidates() lists Pexels' clips with their descriptions
+    candidates = [c for c in deep_dive_build.pexels_candidates(query) if _pexels_id(c["slug"]) not in exclude]
+    pick = judge_stock(query, line, candidates)
+    if pick < 0:
+        return None
+    clip_id = _pexels_id(candidates[pick]["slug"])
+    name = f"px{clip_id}-s15.mp4"
+    path = os.path.join(STOCK_DIR, name)
+    if not (os.path.exists(path) and os.path.getsize(path) > 50_000):
+        raw, tmp = path + ".raw", path + ".part.mp4"
+        try:
+            with open(raw, "wb") as f:
+                f.write(requests.get(candidates[pick]["link"], timeout=180).content)
+            if os.path.getsize(raw) < 50_000:
+                return None
+            # The video exporter seeks the clip 15 times a second. Pexels files are high-bitrate with
+            # keyframes seconds apart, so each seek decoded a long run of frames (a 3-clip video took
+            # over 5 minutes). This copy is 16 s, silent, 900 px wide, 15 fps, every frame a keyframe.
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-t", "16", "-an",
+                            "-vf", "scale=900:-2,fps=15", "-c:v", "libx264", "-preset", "veryfast",
+                            "-crf", "24", "-g", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp],
+                           check=True, timeout=180)
+            if os.path.getsize(tmp) < 50_000:
+                return None
+            os.replace(tmp, path)
+        except (OSError, ValueError, requests.RequestException, subprocess.SubprocessError) as e:
+            print(f"stock clip failed for {query!r}: {e}", file=sys.stderr)
+            return None
+        finally:
+            for f in (raw, tmp):
+                if os.path.exists(f):
+                    os.remove(f)
+    index[key] = clip_id
+    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+    return name, clip_id
+
+def voice_word_starts(audio, content_type, text):
+    """When each word of `text` starts in the voiced audio (seconds), via speech-to-text, so the
+    video's captions and slides follow the real voice. None when it can't be worked out."""
+    conf = load_secrets_dict().get("groq", {})
+    keys = [k for k in [conf.get("api_key")] + list(conf.get("api_keys") or []) if k]
+    if not keys:
+        return None
+    mp3 = "mpeg" in (content_type or "")
+    try:
+        return word_starts(audio, text, list(dict.fromkeys(keys)), "voice.mp3" if mp3 else "voice.wav",
+                           "audio/mpeg" if mp3 else "audio/wav")
+    except Exception as error:
+        print(f"  word times failed: {str(error)[:80]}", flush=True)
+        return None
 
 
 def claude_beats(api_key, headline, subline, details, source):
@@ -367,9 +504,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, code, content_type, body):
+    def _send_bytes(self, code, content_type, body, extra=None):
         self.send_response(code)
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Expose-Headers", "X-Word-Times")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -428,7 +568,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
 
         if parsed.path == "/health":  # the studio checks this to offer one-click "Draft with Claude"
-            self._send(200, {"ok": True, "claude": bool(load_api_key()), "model": MODEL})
+            self._send(200, {"ok": True, "claude": bool(load_api_key()), "model": MODEL,
+                             "pid": os.getpid(), "started": STARTED})
             return
 
         if parsed.path == "/tts":
@@ -444,11 +585,71 @@ class Handler(BaseHTTPRequestHandler):
                 if error:
                     self._send(503, {"error": error})
                     return
-                print(f"  voiceover ({voice}): {len(audio) // 1024} KB for '{text[:50]}...'")
-                self._send_bytes(200, content_type, audio)
+                extra = {}
+                if (params.get("times", ["0"])[0]) == "1":   # captions that follow the voice
+                    starts = voice_word_starts(audio, content_type, text[:2000])
+                    if starts:
+                        extra["X-Word-Times"] = json.dumps([round(t * 1000) for t in starts], separators=(",", ":"))
+                print(f"  voiceover ({voice}): {len(audio) // 1024} KB for '{text[:50]}...'"
+                      f"{' + word times' if extra else ''}")
+                self._send_bytes(200, content_type, audio, extra)
             except Exception as error:
                 print(f"  tts failed ({voice}): {error}")
                 self._send(500, {"error": str(error)[:200]})
+            return
+
+        if parsed.path == "/stockclip":   # b-roll for a video slide with no fitting photo
+            params = urllib.parse.parse_qs(parsed.query)
+            query = (params.get("q", [""])[0]).strip()[:80]
+            line = (params.get("line", [""])[0]).strip()[:400]
+            exclude = {x for x in (params.get("exclude", [""])[0]).split(",") if x}
+            if not query:
+                self._send(400, {"error": "missing q"})
+                return
+            try:
+                found = stock_clip(query, line, exclude)
+            except Exception as error:
+                print(f"  stock clip failed for '{query}': {str(error)[:80]}", flush=True)
+                found = None
+            if not found:
+                self._send(404, {"error": "no matching footage"})
+                return
+            name, clip_id = found
+            print(f"  stock clip for '{query}': {name}", flush=True)
+            self._send(200, {"url": f"http://127.0.0.1:{PORT}/stockfile/{name}", "id": clip_id,
+                             "label": "Illustrative footage · Pexels"})
+            return
+
+        if parsed.path.startswith("/stockfile/"):   # with byte ranges, so the video element can seek
+            name = os.path.basename(urllib.parse.unquote(parsed.path[len("/stockfile/"):]))
+            fpath = os.path.join(STOCK_DIR, name)
+            if not name.endswith(".mp4") or not os.path.isfile(fpath):
+                self._send(404, {"error": "not found"})
+                return
+            size = os.path.getsize(fpath)
+            start, end = 0, size - 1
+            m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                else:
+                    start = max(0, size - int(m.group(2)))
+            with open(fpath, "rb") as handle:
+                handle.seek(start)
+                body = handle.read(end - start + 1)
+            self.send_response(206 if m else 200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            if m:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         if parsed.path == "/beats":

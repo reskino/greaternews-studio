@@ -640,8 +640,10 @@ WRITE_SCHEMA = {"type": "object", "properties": {
 VIDEO_SCHEMA = {"type": "object", "properties": {
     "scenes": {"type": "array", "items": {"type": "string"}},
     "narration": {"type": "array", "items": {"type": "string"}},
-    "photoQueries": {"type": "array", "items": {"type": "string"}}, "sound": {"type": "string"}},
-    "required": ["scenes", "narration", "photoQueries", "sound"]}
+    "hook": {"type": "string"}, "question": {"type": "string"},
+    "photoQueries": {"type": "array", "items": {"type": "string"}},
+    "brollQueries": {"type": "array", "items": {"type": "string"}}, "sound": {"type": "string"}},
+    "required": ["hook", "scenes", "narration", "question", "photoQueries", "brollQueries", "sound"]}
 
 # The card paragraph of news_run_prompt.md, condensed (the worked example shows the rest).
 CARD_RULES = """CARD (the "card" object):
@@ -654,8 +656,11 @@ CARD_RULES = """CARD (the "card" object):
 
 VIDEO_RULES = """You write the script for a GreaterNews short vertical news video, from verified facts only.
 - scenes: 4 to 5 on-screen captions in order. Each is an ALL-CAPS section label in brackets AND a caption of 3-6 words, e.g. "[THE STORY] BoG admits GH¢5 note error". Never the label alone, never a full sentence.
-- narration: one fuller spoken sentence per scene (15-22 words; at most 100 words in all, so the video runs 40-55 seconds), same order, that tells the story. Only the verified facts; no hashtags; NO sign-off (never "Follow GreaterNews" or "News you can trust": the video adds it once).
+- hook: the line the voice says FIRST, over the headline card (at most 14 words), instead of reading the headline aloud. It decides whether people keep watching, so write it to grab a Ghanaian viewer in the first three seconds. If the story touches Ghanaians (prices, the cedi, fuel, jobs and pay, school, health, travel and visas, Ghanaians abroad, cocoa or gold, ECOWAS) and the verified facts support it, LEAD with that effect, e.g. 'Ghana's fuel prices follow crude oil, and crude just jumped above ninety dollars.' Otherwise lead with the most striking fact in plain words, or speak to the viewer directly, e.g. 'Government workers, check your bank accounts today.' Never just repeat the headline; never invent a Ghana link; no clickbait; never a question the video does not answer.
+- narration: one fuller spoken sentence per scene (15-22 words; at most 100 words in all, so the video runs 40-55 seconds), same order, that tells the story. When the story affects Ghanaians, say how in the FIRST or second line, never only at the end. Only the verified facts; no hashtags; NO sign-off and no closing question (never "Follow GreaterNews" or "News you can trust": the video adds those itself).
+- question: the line the voice says at the END, before the sign-off; it is also shown on the last slide. ONE short question (at most 14 words) that makes viewers want to comment, then "Tell us in the comments.", e.g. "Has your December salary arrived yet? Tell us in the comments." For tragedy: "Share your condolences in the comments."
 - photoQueries: one concrete licensed-photo subject per scene (a named person, place, building, team or thing), Ghana-aware, same order, each different; "" for a scene with nothing safe to show.
+- brollQueries: one generic stock-VIDEO search per scene, SAME ORDER as scenes, naming what the line literally shows in 2-4 plain English words with the main subject FIRST (the footage must contain it), e.g. 'fire engine spraying water', 'laboratory test tubes', 'oil refinery flare', 'football stadium crowd', 'banknotes counting'; never a person's or place's name (stock footage can't show them). It plays on slides with no fitting photo, tagged 'Illustrative footage'. People watch moving pictures far longer than photos, so give a photoQuery only for a specific named person, building or place, and leave it empty for generic scenes so their footage plays.
 - sound: newsroom (steady hard news), uplift (sport, entertainment, good news), calm (somber or tragic), breaking (urgent), documentary (features) or tech (technology, innovation, business)."""
 
 
@@ -699,7 +704,7 @@ def write_story(story, rank, slot, today, lead, system, log):
         data = groq_json(system, user, WRITE_SCHEMA, max_tokens=2800, temperature=0.4)
         if all(str(data.get(k) or "").strip() for k in ("facebook", "x")) and isinstance(data.get("card"), dict) \
                 and str(data["card"].get("headline") or "").strip():
-            if lead or data["card"].get("template") == "stat":   # the lead and stat cards get a video
+            if lead or data["card"].get("template") == "stat":   # the top 3 and stat cards get a video
                 try:
                     data["card"].update(write_video(story, data["card"], today, log))
                 except GroqUnavailable as e:
@@ -716,7 +721,7 @@ def write_video(story, card, today, log):
     user = ((example + "\n\n" + "=" * 20 + "\n\n" if example else "") +
             f"NOW YOUR VIDEO. {_calendar(today)}\nCard headline (shown first, as the hook): {card.get('headline')}\n"
             f"Sensitive: {'yes' if story['sensitive'] else 'no'}.\n\n{_facts_block(story)}\n\n"
-            "Write scenes, narration, photoQueries and sound, following the worked example.")
+            "Write hook, scenes, narration, question, photoQueries, brollQueries and sound, following the worked example.")
     return groq_json(VIDEO_RULES + "\n\n" + lessons_text(), user, VIDEO_SCHEMA, max_tokens=2200, temperature=0.4)
 
 
@@ -726,9 +731,9 @@ CHECK_SCHEMA = {"type": "object", "properties": {
         "why": {"type": "string"}}}},
     "headline": {"type": "string"}, "subline": {"type": "string"},
     "facebook": {"type": "string"}, "x": {"type": "string"},
-    "narration": {"type": "array", "items": {"type": "string"}},
+    "narration": {"type": "array", "items": {"type": "string"}}, "hook": {"type": "string"},
     "points": {"type": "array", "items": {"type": "string"}}},
-    "required": ["claims", "headline", "subline", "facebook", "x", "narration", "points"]}
+    "required": ["claims", "headline", "subline", "facebook", "x", "narration", "hook", "points"]}
 
 
 def factcheck(story, written, log):
@@ -743,12 +748,12 @@ def factcheck(story, written, log):
             (f"\nQUOTE: \"{q['text']}\" ({q['speaker']})" if q["text"] else "") +
             f"\nLABEL: {story['label']}\n\nTO CHECK:\nHEADLINE: {c.get('headline', '')}\nSUBLINE: {c.get('subline', '')}"
             "\nPOINTS:\n" + ("\n".join(points) or "(none)") +
-            f"\nFACEBOOK:\n{written['facebook']}\nX:\n{written['x']}\nNARRATION:\n" +
+            f"\nFACEBOOK:\n{written['facebook']}\nX:\n{written['x']}\nVIDEO HOOK: {c.get('hook') or '(none)'}\nNARRATION:\n" +
             ("\n".join(f"{i + 1}. {n}" for i, n in enumerate(narration)) or "(none)"))
     try:
         data = groq_json(
             "You are the GreaterNews fact-checker. STEP 1: list EVERY factual claim in the texts (the headline, the "
-            "subline, each sentence of the posts and the narration, including claims about what happens next), each "
+            "subline, each sentence of the posts, the video hook and the narration, including claims about what happens next), each "
             "with a verdict against the verified facts: supported, unsupported (the facts don't say it, or say less) "
             "or contradicted. Examples: 'awaits presidential assent' when the facts say a vote is still pending = "
             "contradicted; 'wins the title' when the facts say it reached the final = unsupported; a weekday, date or "
@@ -783,6 +788,8 @@ def factcheck(story, written, log):
     fixed = [str(n).strip() for n in data.get("narration") or []]
     if narration and len(fixed) == len(narration) and all(fixed):
         c["narration"] = fixed
+    if str(c.get("hook") or "").strip() and str(data.get("hook") or "").strip() not in ("", "(none)"):
+        c["hook"] = str(data["hook"]).strip()
     fixed_points = [str(p).strip() for p in data.get("points") or [] if str(p).strip()]
     if points and len(fixed_points) <= len(points):
         c["points"] = fixed_points[:3]
@@ -968,11 +975,13 @@ def build_card(story, written, lead, used_slugs, log=None):
     narration = [SIGN_OFF.sub("", str(x)).strip() for x in (c.get("narration") or [])]
     narration = [x for x in narration if x]
     queries = [str(x).strip() for x in (c.get("photoQueries") or [])]
+    brolls = [str(x).strip() for x in (c.get("brollQueries") or [])]
     k = min(len(scenes), len(narration), 6)
     video = (lead or template == "stat") and k >= 3
     if video:
         scenes, narration = scenes[:k], narration[:k]
         queries = (queries + [""] * k)[:k]
+        brolls = (brolls + [""] * k)[:k] if not story["sensitive"] else [""] * k
         # Groq often repeats one subject ("Bank of Ghana building") for every beat, and the video then
         # shows the same photo again and again: give repeats the next unused named subject instead.
         spare = [str(x).strip() for x in [c.get("photoQuery")] + list(c.get("photoFallbacks") or []) + story["people"]
@@ -988,7 +997,11 @@ def build_card(story, written, lead, used_slugs, log=None):
         scenes = repair_scenes(scenes, narration, log)
         video = bool(scenes)
     if not video:
-        scenes, narration, queries = [], [], []
+        scenes, narration, queries, brolls = [], [], [], []
+    hook = SIGN_OFF.sub("", str(c.get("hook") or "")).strip() if video else ""
+    question = SIGN_OFF.sub("", str(c.get("question") or "")).strip() if video else ""
+    if question and "?" not in question and "comment" not in question.lower():
+        question = ""   # not a question for the comments: the video's default one is used
     outlets = []
     for s in story["sources"]:
         o = (s.get("outlet") or domain(s["url"])).strip()
@@ -1029,8 +1042,11 @@ def build_card(story, written, lead, used_slugs, log=None):
         "photoFallbacks": [] if sensitive else [str(x).strip() for x in (c.get("photoFallbacks") or []) if str(x).strip()][:3],
         "points": [] if sensitive else [str(x).strip() for x in (c.get("points") or []) if str(x).strip()][:3],
         "scenes": scenes,
+        "hook": hook,
         "narration": narration,
+        "question": question,
         "photoQueries": queries,
+        "brollQueries": brolls,
         "sound": (sound if sound in SOUNDS else ("calm" if sensitive else "newsroom")) if video else "none",
         "voice": "groq" if video else "none",
     }
@@ -1057,7 +1073,7 @@ def pack_markdown(label, slot, stories, cards, written, dropped, engine, why):
                 "### C. Instagram", w["instagram"].strip(), "", "### D. WhatsApp", w["whatsapp"].strip()]
         if c["video"]:
             out += ["", "### E. Short Video Script (30–45s): today's #1 story" if i == 1 else "### E. Short Video Script",
-                    f"**HOOK (0–3s):** {c['narration'][0]}", f"**STORY:** {' '.join(c['narration'][1:])}",
+                    f"**HOOK (0–3s):** {c.get('hook') or c['narration'][0]}", f"**STORY:** {' '.join(c['narration'][1:])}",
                     "**CTA:** Follow GreaterNews. News you can trust."]
         out += ["", "### F. News Card Text",
                 f"- **Template:** {c['template'].title()}{' (chip: ' + c['chip'] + ')' if c['chip'] else ''}"
@@ -1123,7 +1139,7 @@ def groq_daily_pack(label, slot, *, out_dir=CONTENT, log=None, why="the Claude A
         cards, written, done, used = [], [], [], set()
         for i, story in enumerate(lineup, 1):
             try:
-                w = write_story(story, i, slot, today, i == 1, system, say)
+                w = write_story(story, i, slot, today, i <= 3, system, say)   # the top 3 post as Reels
             except GroqUnavailable as e:
                 say(f"  groq write: story {i} failed ({e}); skipped")
                 dropped.append(f"{story['headline'][:70]} (writing failed)")
@@ -1139,7 +1155,7 @@ def groq_daily_pack(label, slot, *, out_dir=CONTENT, log=None, why="the Claude A
             w["card"]["subline"] = fix_weekdays(w["card"].get("subline"), days)
             w["card"]["narration"] = [fix_weekdays(n, days) for n in w["card"].get("narration") or []]
             w["x"] = fit_x(w["x"], story, say)
-            card = build_card(story, w, not cards, used, say)   # the first story written leads
+            card = build_card(story, w, len(cards) < 3, used, say)   # the first 3 written get videos (Reels)
             cards.append(card)
             written.append(w)
             done.append(story)
