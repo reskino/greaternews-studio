@@ -10,6 +10,10 @@ shutdowns, restarts, sleep and power cuts:
 news_run.py itself guarantees once-per-slot-per-day, resumes half-finished runs, and skips a slot when
 it's too late (morning after 15:00, evening after 23:00) or too early (evening before 16:30).
 
+Also "GreaterNews Stories": every 30 minutes, publish_stories.py posts each Facebook post that has gone
+live (and still exists) as a Page story, at most 4 a day. It doesn't wake the PC; a missed slot is
+simply picked up by the next one.
+
   python scripts/install_news_schedule.py
 """
 
@@ -65,6 +69,45 @@ def xml(name, at, command, description, s4u):
 """
 
 
+STORIES_CMD, ROOT_DIR = r"C:\GreaterNews\stories-run.cmd", r"C:\GreaterNews"
+
+
+def stories_xml(s4u):
+    """Every 30 minutes, all day. No wake-from-sleep (48 wakes a day for this would be silly), no
+    retries (the next slot is 30 minutes away), 20-minute cap, never two copies at once."""
+    start = date.today().isoformat()
+    logon_type = "S4U" if s4u else "InteractiveToken"
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>GreaterNews: live Facebook posts also go up as Page stories (max 4 a day).</Description></RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger><StartBoundary>{start}T00:05:00</StartBoundary><Enabled>true</Enabled>
+      <Repetition><Interval>PT30M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>{USER}</UserId><LogonType>{logon_type}</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT20M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{STORIES_CMD}</Command><WorkingDirectory>{ROOT_DIR}</WorkingDirectory></Exec></Actions>
+</Task>
+"""
+
+
 def register(name, body):
     path = os.path.join(tempfile.gettempdir(), "gn-task.xml")
     with open(path, "w", encoding="utf-16") as h:
@@ -82,6 +125,13 @@ def main():
             ok, out = register(name, xml(name, at, command, description, s4u=False))
             mode = "runs while you're logged in (+ catch-up at logon)"
         print(f"{'OK ' if ok else 'FAILED'} {name}: {mode if ok else out}")
+    name = "GreaterNews Stories"
+    ok, out = register(name, stories_xml(s4u=True))
+    mode = "every 30 min, even when nobody is logged in"
+    if not ok:
+        ok, out = register(name, stories_xml(s4u=False))
+        mode = "every 30 min while you're logged in"
+    print(f"{'OK ' if ok else 'FAILED'} {name}: {mode if ok else out}")
     return 0
 
 
