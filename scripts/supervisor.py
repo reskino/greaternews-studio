@@ -261,7 +261,15 @@ def check_video(path, card, voice_wanted):
     info = probe_video(path)
     if not 12 <= info["duration"] <= 240:
         problems.append(f"video is {info['duration']:.0f}s long (expected 12-240s)")
-    if voice_wanted:
+    # The music edition (the voice failed; read-along captions over music) has no voice to check, but
+    # it must still have sound: never a silent video.
+    music_edition = _load_json(re.sub(r"_9x16\.\w+$", ".render.json", path), {}).get("edition") == "music"
+    if music_edition:
+        if not info["audio"]:
+            problems.append("music edition has no sound track")
+        elif info["mean_db"] is not None and info["mean_db"] < -45:
+            problems.append(f"music edition is silent (mean {info['mean_db']:.0f} dB)")
+    elif voice_wanted:
         if not info["audio"]:
             problems.append("video has no sound track (narration missing)")
         elif info["mean_db"] is not None and info["mean_db"] < -45:

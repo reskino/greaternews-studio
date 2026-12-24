@@ -43,7 +43,7 @@ def _footage_line(c):
     return f"• {head} — {url}" if url and head else (f"• {head or url}" if (head or url) else "")
 
 
-def build_post_text(post, footage=None):
+def build_post_text(post, footage=None, music=""):
     """Assemble the Facebook caption: hook -> body -> clickable sources -> footage credits -> CTA -> hashtags."""
     caption = (post.get("caption") or "").strip()
     body = (post.get("body") or "").strip()
@@ -58,6 +58,8 @@ def build_post_text(post, footage=None):
     foot_lines = list(dict.fromkeys(ln for ln in (_footage_line(c) for c in (footage or [])) if ln))
     if foot_lines:
         parts.append("🎥 Footage\n" + "\n".join(foot_lines))
+    if music:
+        parts.append("🎵 Music: " + music)   # CC BY tracks ask for this credit
     if cta:
         parts.append(cta)
     if hashtags:
@@ -74,10 +76,11 @@ def main(spec_path):
         sys.exit(1)
 
     credits_path = os.path.join(ROOT, "content", "deep-dive", f"{slug}_credits.json")
-    footage = []
-    if os.path.exists(credits_path):   # written by deep_dive_build.py when it used news clips
-        footage = (json.load(open(credits_path, encoding="utf-8")) or {}).get("footage") or []
-    text = build_post_text(spec.get("post", {}), footage)
+    footage, music = [], ""
+    if os.path.exists(credits_path):   # written by deep_dive_build.py: news clips and the music bed
+        saved = json.load(open(credits_path, encoding="utf-8")) or {}
+        footage, music = saved.get("footage") or [], str(saved.get("music") or "")
+    text = build_post_text(spec.get("post", {}), footage, music)
 
     item = {"platform": "facebook", "status": "pending", "video": video_rel, "text": text}
     cover_rel = f"deep-dive/{slug}_cover.png"   # the build's cover card -> the video's thumbnail
@@ -92,7 +95,7 @@ def main(spec_path):
     print(f"\nPost text:\n{text}\n")
     print("Next:")
     print(f"  1) Review: content/{video_rel}")
-    print(f"  2) Schedule (2h out, review in Facebook first):")
+    print("  2) Schedule (2h out, review in Facebook first):")
     print(f"     python scripts/publish.py --date deepdive_{slug} --all --schedule +2h")
 
 

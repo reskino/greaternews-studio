@@ -162,7 +162,7 @@ def port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py")
+HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py", "deep_dive_build.py")  # resolver imports deep_dive_build for b-roll
 
 
 def refresh_helper():
@@ -271,6 +271,36 @@ def footage_credits(label, it):
     return out
 
 
+def music_credit(label, it):
+    """The credit a CC BY music bed asks for (public/music/tracks.json "credit"), from the render report."""
+    vid = it.get("video") or ""
+    slug = os.path.basename(vid).rsplit("_9x16", 1)[0]
+    try:
+        report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str((report.get("music") or {}).get("credit") or "").strip()
+
+
+def music_edition_notes(label, notes):
+    """Say which videos are the music edition: the voice failed, so the renderer made the slides with
+    read-along captions over music instead of posting a silent photo (Dec 24)."""
+    folder = os.path.join(CONTENT, label, "assets")
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".render.json"))
+    except OSError:
+        return
+    for name in names:
+        try:
+            report = json.load(open(os.path.join(folder, name), encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if report.get("edition") == "music":
+            why = re.sub(r"^Error:\s*", "", str(report.get("voiceError") or "voice failed"))[:90]
+            notes.append(f"Music edition for '{report.get('slug', name[:-12])}': no voice ({why}), "
+                         "so it posts with read-along captions over music instead of as a photo.")
+
+
 def add_footage_credits(label, notes):
     """Write the footage credits a licence requires into each pending Facebook post, under its sources."""
     p = os.path.join(CONTENT, f"queue_{label}.json")
@@ -282,17 +312,22 @@ def add_footage_credits(label, notes):
     for it in queue.get("items", []):
         if it.get("platform") != "facebook" or it.get("status", "pending") != "pending" or not it.get("video"):
             continue
-        credits = footage_credits(label, it)
         text = it.get("text") or ""
-        if not credits or "🎥 Footage:" in text:
+        add = []
+        credits = footage_credits(label, it)
+        if credits and "🎥 Footage:" not in text:
+            add.append("🎥 Footage: " + "; ".join(credits))
+        music = music_credit(label, it)
+        if music and "🎵 Music:" not in text:
+            add.append("🎵 Music: " + music)
+        if not add:
             continue
-        line = "🎥 Footage: " + "; ".join(credits)
         lines = text.split("\n")
         at = next((i + 1 for i, ln in enumerate(lines) if ln.strip().startswith("(Source:")), len(lines))
-        lines.insert(at, line)
+        lines[at:at] = add
         it["text"] = "\n".join(lines)
         changed = True
-        notes.append(f"Footage credit added to '{headline_of(it)[:50]}': {'; '.join(credits)[:120]}")
+        notes.append(f"Credit added to '{headline_of(it)[:50]}': {' | '.join(add)[:140]}")
     if changed:
         with open(p, "w", encoding="utf-8", newline="\n") as h:
             json.dump(queue, h, indent=2, ensure_ascii=False)
@@ -370,8 +405,14 @@ def voice_stats(notes, days=7):
                                      params={"access_token": tok, "fields": "views"}).json().get("views")
                 except requests.RequestException:
                     n = None
-                if isinstance(n, int) and slug in voice_of:
-                    views.setdefault(voice_of[slug], []).append(n)
+                try:
+                    edition = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"),
+                                             encoding="utf-8")).get("edition")
+                except (OSError, ValueError):
+                    edition = None
+                who = "music only" if edition == "music" else voice_of.get(slug)
+                if isinstance(n, int) and who:
+                    views.setdefault(who, []).append(n)
     if views:
         notes.append(f"Voices, last {days} days (views per video): " + " · ".join(
             f"{v} {sum(ns) / len(ns):.0f} avg over {len(ns)}" for v, ns in sorted(views.items())))
@@ -609,6 +650,7 @@ def main():
         else:
             notes.append("No new stories cleared the verification bar.")
         fallback_to_images(label, notes)
+        music_edition_notes(label, notes)
         add_footage_credits(label, notes)   # licence credits in the text; none on the video
         # The duty editor checks every post before anything is scheduled: real photo, files, sound,
         # complete text, card and caption agree, no repeats — then Claude looks at each card. What it

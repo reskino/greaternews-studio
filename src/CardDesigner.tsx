@@ -1587,6 +1587,10 @@ export default function CardDesigner({
                     </optgroup>
                   ) : null}
                 </select>
+                {(() => {
+                  const credit = musicTracks.find((track) => track.id === videoSound)?.credit;
+                  return credit ? <span className="gn-hint">Add to your post: 🎵 Music: {credit}</span> : null;
+                })()}
               </div>
             </div>
             <div className="field-grid">

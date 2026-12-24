@@ -30,7 +30,13 @@ export type VideoConfig = {
   hook?: string; // spoken opener over the headline card (blank: the voice reads the headline)
   question?: string; // spoken close that invites comments (blank: "What do you think? Tell us in the comments.")
   requireVoice?: boolean; // automatic renders: throw rather than make a silent video when the voice fails
+  // No voice (the music edition): each slide stays up long enough to READ its line, and the line runs
+  // as the live caption, so the captions tell the whole story over the music.
+  readAlong?: boolean;
 };
+
+// Reading pace for read-along captions: ~2.6 words a second, comfortable in 3-word groups.
+const READ_MS_PER_WORD = 380;
 
 type MotionSpec = { zoom: number; transition: 'crossfade' | 'slide' | 'cut'; transitionMs: number };
 
@@ -254,7 +260,12 @@ function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: numbe
     ctx.restore();
   }
   ctx.drawImage(scene.bitmap, offsetX, 0, width, height);
-  if (scene.frame) drawMediaFrame(ctx, scene.frame, p, zoom, offsetX);
+  // A long photo slide gets one quick punch-in halfway (an editor's cut), so a still doesn't go stale
+  // for 10+ seconds. Footage moves by itself and is left alone.
+  const punch = !scene.clip && scene.durationMs >= 6500 && zoom > 0
+    ? 0.07 * easeOutCubic(Math.max(0, Math.min(1, (localMs - scene.durationMs / 2) / 260)))
+    : 0;
+  if (scene.frame) drawMediaFrame(ctx, scene.frame, p, zoom, offsetX, punch);
   drawOverlay(ctx, scene, height, localMs, offsetX);
   drawSubtitle(ctx, scene, localMs, offsetX, accent);
 }
@@ -341,6 +352,22 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTr
       const scale = Math.max(0.6, voiceMs / currentTotal);
       built.forEach((scene) => {
         scene.durationMs = Math.round(scene.durationMs * scale);
+      });
+    }
+  } else if (!voice && config.readAlong && built.length > 0) {
+    // The same script the voice would say (minus the spoken sign-off: the closing card shows
+    // COMMENT · SHARE · FOLLOW), each piece timed for reading on its own slide.
+    const pieces = voicePieces(options.headline, scenes, config.narration, config.hook, config.question)
+      .filter((piece) => piece.text !== SIGN_OFF);
+    if (pieces.every((piece) => piece.slide >= 0 && piece.slide < built.length)) {
+      const words = built.map(() => [] as string[]);
+      pieces.forEach((piece) => words[piece.slide].push(...piece.text.split(/\s+/).filter(Boolean)));
+      built.forEach((scene, i) => {
+        const floor = scene.kind === 'hero' ? 2600 : scene.kind === 'cta' ? 3200 : 2400;
+        scene.durationMs = Math.max(floor, words[i].length * READ_MS_PER_WORD + 900);
+        if (scene.subRect && words[i].length) {
+          scene.subtitle = { words: words[i], starts: estimatedStarts(words[i].map(wordWeight), scene.durationMs) };
+        }
       });
     }
   }
@@ -465,7 +492,9 @@ async function renderAudioMix(sound: VideoSound, musicBuffer: AudioBuffer | null
 
   if (hasMusic) {
     const master = octx.createGain();
-    const level = voiceBuffer ? 0.2 : 0.4; // duck music under narration, but keep it present to fill pauses
+    // Under the voice: about 14 dB below it (0.2 was ~18 dB, too faint to notice). Music on its own (the
+    // music edition) plays at a normal listening level; 0.4 is kept for the generated bed.
+    const level = voiceBuffer ? 0.3 : musicBuffer ? 0.9 : 0.4;
     master.gain.setValueAtTime(0.0001, 0);
     master.gain.exponentialRampToValueAtTime(level, 0.6);
     master.gain.setValueAtTime(level, Math.max(0.6, durSec - 1.2));
@@ -680,7 +709,7 @@ async function exportViaMediaRecorder(
 
     if (hasMusic) {
       const master = audioCtx.createGain();
-      const level = voiceBuffer ? 0.2 : 0.4;
+      const level = voiceBuffer ? 0.3 : musicBuffer ? 0.9 : 0.4; // same levels as renderAudioMix
       master.gain.setValueAtTime(0.0001, now);
       master.gain.exponentialRampToValueAtTime(level, now + 0.6);
       master.gain.setValueAtTime(level, now + Math.max(0.6, fullSeconds - 1.2));

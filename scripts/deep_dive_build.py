@@ -655,25 +655,68 @@ def pexels_candidates(q, per_page=15):
     return out
 
 
+# Dark footage: a clip that averages under DARK_REFUSE (0-255) is murky on a phone and is refused (the
+# picker tries the next match); one under DARK_LIFT has its midtones lifted. Dec 24: a "film camera on
+# set" clip averaging 39 played as a near-black box in the Clint Eastwood video.
+DARK_REFUSE, DARK_LIFT = 42, 75
+
+
+def clip_luma(path, seconds=16):
+    """A clip's average brightness (0-255) over its first `seconds`, sampled once a second; None if unknown."""
+    try:
+        out = subprocess.run(["ffmpeg", "-v", "error", "-t", str(seconds), "-i", path, "-vf",
+                              "fps=1,scale=160:-2,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+                              "-f", "null", "-"], capture_output=True, text=True, timeout=180).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    vals = [float(v) for v in re.findall(r"YAVG=([0-9.]+)", out)]
+    return sum(vals) / len(vals) if vals else None
+
+
+def lift_filter(luma):
+    """ffmpeg filter text (leading comma) that lifts a dim clip's midtones; '' when it isn't needed."""
+    if luma is None or luma >= DARK_LIFT:
+        return ""
+    gamma = 1.0 + 0.5 * min(1.0, (DARK_LIFT - luma) / (DARK_LIFT - DARK_REFUSE))
+    return f",eq=gamma={gamma:.2f}:saturation=1.06"
+
+
 def pexels_video(q, path):
     """Pick the clip whose description (the pexels.com URL slug) best matches the query, in Pexels'
     own rank order on ties. Clips that don't match enough are refused (the caller falls back to a
     still) — a loosely related clip under specific narration misleads viewers. Downloads ~1080p,
     not 4K. (Previously this took the highest-resolution clip of all results, regardless of match.)
+    A murky clip is refused and the next match tried; a dim one is brightened.
     News-video b-roll doesn't use this word match: resolver.stock_clip has a model judge the
     descriptions (word matching took incense smoke for "burning building smoke")."""
     want = _stems(q)
     need = max(1, -(-len(want) // 3))                      # match at least a third of the query's words
-    best = None
-    for c in pexels_candidates(q, per_page=12):
+    ranked = []
+    for rank, c in enumerate(pexels_candidates(q, per_page=12)):
         score = len(want & _stems(c["slug"]))
-        if score >= need and (best is None or score > best[0]):
-            best = (score, c["link"], c["slug"])
-    if not best:
-        return False
-    open(path, "wb").write(requests.get(best[1], timeout=180).content)
-    print(f"    b-roll: {best[2]} (matched {best[0]}/{len(want)})")
-    return True
+        if score >= need:
+            ranked.append((-score, rank, c))
+    for _neg, _rank, c in sorted(ranked, key=lambda t: t[:2])[:3]:
+        open(path, "wb").write(requests.get(c["link"], timeout=180).content)
+        luma = clip_luma(path)
+        if luma is not None and luma < DARK_REFUSE:
+            print(f"    b-roll: {c['slug']} too dark ({luma:.0f}/255), trying the next")
+            os.remove(path)
+            continue
+        lift = lift_filter(luma)
+        if lift:
+            tmp = path + ".lift.mp4"
+            try:
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-an", "-vf", lift[1:],
+                                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", tmp],
+                               check=True, timeout=300)
+                os.replace(tmp, path)
+            except (OSError, subprocess.SubprocessError):
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        print(f"    b-roll: {c['slug']} (matched {-_neg}/{len(want)}{', brightened' if lift else ''})")
+        return True
+    return False
 
 
 # ---- Real news footage, only when it's free to reuse ------------------------------------------
@@ -1022,6 +1065,17 @@ def concat_reencode(segments, out):
                   "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", out])
 
 
+def track_credit(music):
+    """The credit a music file's licence asks for (tracks.json "credit"), or ""."""
+    if not music or music == "generated":
+        return ""
+    try:
+        tracks = json.load(open(os.path.join(ROOT, "public", "music", "tracks.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return next((str(t.get("credit") or "") for t in tracks if isinstance(t, dict) and t.get("file") == music), "")
+
+
 def real_track(music, mood, seed=""):
     """A real music file from public/music/ for the bed. 'generated' (the old synthesized pad, which
     viewers heard as a hum) now means: a track whose tracks.json mood fits, else no music at all."""
@@ -1056,7 +1110,7 @@ def add_music(video_in, out_path, music):
         pre = ""
     fade_out = max(0.0, dur - 1.5)
     fc = (
-        f"[1:a]{pre}afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=1.5,volume=0.16,"
+        f"[1:a]{pre}afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=1.5,volume=0.24,"
         "aformat=channel_layouts=stereo:sample_rates=48000[bed];"
         "[0:a][bed]amix=inputs=2:duration=first:normalize=0[a]"
     )
@@ -1193,7 +1247,7 @@ def build(spec):
     # Footage credits for the post text (deep_dive_publish.py) - rewritten every build so a rebuild
     # without clips doesn't leave stale credits behind.
     with open(os.path.join(OUT_DIR, f"{slug}_credits.json"), "w", encoding="utf-8", newline="\n") as h:
-        json.dump({"footage": credits}, h, indent=2, ensure_ascii=False)
+        json.dump({"footage": credits, "music": track_credit(music)}, h, indent=2, ensure_ascii=False)
     print(f"Done: {out}  ({duration(out):.1f}s)")
     shutil.rmtree(work, ignore_errors=True)  # free the temp assets/segments
 

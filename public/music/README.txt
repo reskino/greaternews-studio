@@ -11,8 +11,13 @@ GreaterNews — your own royalty-free music tracks
 
    - "file" must match the file name exactly (case-sensitive).
    - "label" is what shows in the Video sound dropdown.
+   - "mood" (newsroom, breaking, documentary, tech, calm, lofi, uplift, afro, anthem) lets the
+     news runs pick a fitting track for each story.
+   - "credit": the line a CC BY licence asks for. The runs add "🎵 Music: <credit>" to the post,
+     and the studio shows it under the sound menu so you can copy it into your post.
 
-3. Commit + push so it deploys (git add public/music && git commit && git push).
+3. Only km-*.mp3 (Kevin MacLeod, CC BY 4.0) are in git; other audio here stays on this PC
+   (.gitignore). To publish another track to the web studio, add an exception to .gitignore.
 
 They then appear in the studio under "My music", can be previewed, and are mixed
 under the voiceover just like the built-in moods. Tracks loop to fill the video.

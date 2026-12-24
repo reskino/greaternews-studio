@@ -1,7 +1,8 @@
 // Optional user-provided music tracks. Drop audio files in public/music/ and list them in
 // public/music/tracks.json ([{ file, label }]); they show up as selectable video sounds and are
 // mixed under the voiceover. Served from the app's own origin, so no CORS issues.
-export type MusicTrack = { id: string; label: string; url: string; mood?: string };
+// credit: what the licence asks the post to say (CC BY tracks), e.g. '"Inspired" by Kevin MacLeod (incompetech.com), CC BY 4.0'.
+export type MusicTrack = { id: string; label: string; url: string; mood?: string; credit?: string };
 
 // A sound value of `track:<file>` refers to a user track; anything else is a built-in synth mood.
 export function isTrackId(sound: string): boolean {
@@ -15,10 +16,10 @@ export async function loadMusicTracks(): Promise<MusicTrack[]> {
     if (!response.ok) {
       return [];
     }
-    const raw = (await response.json()) as Array<{ file?: string; label?: string; mood?: string }>;
+    const raw = (await response.json()) as Array<{ file?: string; label?: string; mood?: string; credit?: string }>;
     return raw
       .filter((track) => track && track.file)
-      .map((track) => ({ id: `track:${track.file}`, label: String(track.label || track.file), url: `${base}music/${track.file}`, mood: track.mood }));
+      .map((track) => ({ id: `track:${track.file}`, label: String(track.label || track.file), url: `${base}music/${track.file}`, mood: track.mood, credit: track.credit }));
   } catch {
     return [];
   }

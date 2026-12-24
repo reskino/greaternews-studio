@@ -52,10 +52,10 @@ let tracksCache: Promise<MusicTrack[]> | null = null;
 function serverTracks(): Promise<MusicTrack[]> {
   tracksCache ??= fetch(`${SERVER}/music/tracks.json`, { cache: 'no-cache' })
     .then((r) => (r.ok ? r.json() : []))
-    .then((raw: Array<{ file?: string; label?: string; mood?: string }>) =>
+    .then((raw: Array<{ file?: string; label?: string; mood?: string; credit?: string }>) =>
       (Array.isArray(raw) ? raw : [])
         .filter((t) => t && t.file)
-        .map((t) => ({ id: `track:${t.file}`, label: String(t.label || t.file), url: `${SERVER}/music/${t.file}`, mood: t.mood })))
+        .map((t) => ({ id: `track:${t.file}`, label: String(t.label || t.file), url: `${SERVER}/music/${t.file}`, mood: t.mood, credit: t.credit })))
     .catch(() => []);
   return tracksCache;
 }
@@ -173,6 +173,9 @@ type RenderReport = {
   files: string[];
   errors: string[];
   look?: string; // the card style and slide layout this card was drawn with
+  music?: { file: string; credit: string }; // the bed under the voice, and the credit its licence asks for
+  edition?: 'music'; // no voice: read-along captions over the music (the supervisor skips the voice check)
+  voiceError?: string; // why the voice failed, for the run report
 };
 
 // One stuck video (headless MediaRecorder can wedge) must never block the rest of the batch.
@@ -443,6 +446,9 @@ async function run() {
         const moodTrack = card.music ? null : trackForMood(card.sound, await serverTracks(), card.slug);
         const musicUrl = card.music ? (/^https?:/.test(card.music) ? card.music : `${SERVER}/music/${card.music.split('/').pop()}`) : moodTrack?.url;
         log(`${card.slug}: music ${musicUrl ? `"${card.music ?? moodTrack?.label}"` : 'none (voice only)'}`);
+        // The licence of a CC BY track asks for a credit: news_run puts it in the post text.
+        const usedTrack = moodTrack ?? (card.music ? (await serverTracks()).find((t) => t.url.endsWith(`/${card.music?.split('/').pop()}`)) : undefined);
+        if (musicUrl) report.music = { file: musicUrl.split('/').pop() ?? '', credit: usedTrack?.credit ?? '' };
         try {
           const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: card.voice, voiceName: card.voiceName, hook: card.hook, question: card.question, requireVoice: true }, progress), hasClips ? 300_000 : 240_000); // a narrated ~50s video takes >90s to encode; clips also seek
           log(`${card.slug}: video encoded in ${Math.round((performance.now() - videoStarted) / 1000)}s`);
@@ -451,9 +457,31 @@ async function run() {
           report.files.push(`${card.slug}_9x16.${extension}`);
           log(`✓ ${card.slug}_9x16.${extension} (${Math.round(blob.size / 1024)} KB)`, 'ok');
         } catch (error) {
-          failed += 1;
-          report.errors.push(`video: ${String(error)}`);
-          log(`✗ ${card.slug} video: ${String(error)}`, 'err');
+          // No voice (allowance used up, voice service down): rather than a silent photo post, make the
+          // music edition - the same slides with the whole story as read-along captions over the music
+          // (owner, Dec 24: "some images can also have sound to attract viewership"). Without a music
+          // track the post still falls back to its card image: never a silent video.
+          let saved = false;
+          if (/no voiceover/.test(String(error)) && musicUrl) {
+            log(`${card.slug}: no voice (${String(error).slice(0, 90)}) - making the music edition`);
+            try {
+              const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: 'none', hook: card.hook, question: card.question, readAlong: true }, progress), hasClips ? 300_000 : 240_000);
+              await upload(`${card.slug}_9x16.${extension}`, blob);
+              rendered += 1;
+              report.files.push(`${card.slug}_9x16.${extension}`);
+              report.edition = 'music';
+              report.voiceError = String(error).slice(0, 200);
+              saved = true;
+              log(`✓ ${card.slug}_9x16.${extension} music edition (${Math.round(blob.size / 1024)} KB)`, 'ok');
+            } catch (again) {
+              report.errors.push(`music edition: ${String(again)}`);
+            }
+          }
+          if (!saved) {
+            failed += 1;
+            report.errors.push(`video: ${String(error)}`);
+            log(`✗ ${card.slug} video: ${String(error)}`, 'err');
+          }
         }
       }
 

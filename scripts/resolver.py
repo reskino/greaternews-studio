@@ -422,8 +422,10 @@ def _seekable_copy(src, dst, seconds=16):
     import subprocess
     tmp = dst + ".part.mp4"
     try:
+        import deep_dive_build   # your own footage is never refused for being dark, only brightened
+        lift = deep_dive_build.lift_filter(deep_dive_build.clip_luma(src, seconds))
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-t", str(seconds), "-an",
-                        "-vf", "scale=900:-2,fps=15", "-c:v", "libx264", "-preset", "veryfast",
+                        "-vf", "scale=900:-2,fps=15" + lift, "-c:v", "libx264", "-preset", "veryfast",
                         "-crf", "24", "-g", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp],
                        check=True, timeout=240)
         if os.path.getsize(tmp) < 50_000:
@@ -488,40 +490,54 @@ def stock_clip(query, line="", exclude=()):
     if known and known not in exclude and os.path.exists(os.path.join(STOCK_DIR, f"px{known}-s15.mp4")):
         return f"px{known}-s15.mp4", known
     import deep_dive_build   # its pexels_candidates() lists Pexels' clips with their descriptions
-    candidates = [c for c in deep_dive_build.pexels_candidates(query) if _pexels_id(c["slug"]) not in exclude]
-    pick = judge_stock(query, line, candidates)
-    if pick < 0:
-        return None
-    clip_id = _pexels_id(candidates[pick]["slug"])
-    name = f"px{clip_id}-s15.mp4"
-    path = os.path.join(STOCK_DIR, name)
-    if not (os.path.exists(path) and os.path.getsize(path) > 50_000):
-        raw, tmp = path + ".raw", path + ".part.mp4"
-        try:
-            with open(raw, "wb") as f:
-                f.write(requests.get(candidates[pick]["link"], timeout=180).content)
-            if os.path.getsize(raw) < 50_000:
-                return None
-            # The video exporter seeks the clip 15 times a second. Pexels files are high-bitrate with
-            # keyframes seconds apart, so each seek decoded a long run of frames (a 3-clip video took
-            # over 5 minutes). This copy is 16 s, silent, 900 px wide, 15 fps, every frame a keyframe.
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-t", "16", "-an",
-                            "-vf", "scale=900:-2,fps=15", "-c:v", "libx264", "-preset", "veryfast",
-                            "-crf", "24", "-g", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp],
-                           check=True, timeout=180)
-            if os.path.getsize(tmp) < 50_000:
-                return None
-            os.replace(tmp, path)
-        except (OSError, ValueError, requests.RequestException, subprocess.SubprocessError) as e:
-            print(f"stock clip failed for {query!r}: {e}", file=sys.stderr)
+    dark = set(index.get("_dark") or [])   # clips found too murky to use (deep_dive_build.DARK_REFUSE)
+    candidates = [c for c in deep_dive_build.pexels_candidates(query)
+                  if _pexels_id(c["slug"]) not in exclude and _pexels_id(c["slug"]) not in dark]
+    for _attempt in range(3):
+        pick = judge_stock(query, line, candidates)
+        if pick < 0:
             return None
-        finally:
-            for f in (raw, tmp):
-                if os.path.exists(f):
-                    os.remove(f)
-    index[key] = clip_id
-    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
-    return name, clip_id
+        clip_id = _pexels_id(candidates[pick]["slug"])
+        name = f"px{clip_id}-s15.mp4"
+        path = os.path.join(STOCK_DIR, name)
+        if not (os.path.exists(path) and os.path.getsize(path) > 50_000):
+            raw, tmp = path + ".raw", path + ".part.mp4"
+            try:
+                with open(raw, "wb") as f:
+                    f.write(requests.get(candidates[pick]["link"], timeout=180).content)
+                if os.path.getsize(raw) < 50_000:
+                    return None
+                luma = deep_dive_build.clip_luma(raw)
+                if luma is not None and luma < deep_dive_build.DARK_REFUSE:
+                    print(f"  stock clip {clip_id} too dark ({luma:.0f}/255), asking for another", file=sys.stderr)
+                    dark.add(clip_id)
+                    index["_dark"] = sorted(dark)
+                    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+                    candidates.pop(pick)
+                    continue
+                # The video exporter seeks the clip 15 times a second. Pexels files are high-bitrate with
+                # keyframes seconds apart, so each seek decoded a long run of frames (a 3-clip video took
+                # over 5 minutes). This copy is 16 s, silent, 900 px wide, 15 fps, every frame a keyframe;
+                # a dim clip also has its midtones lifted.
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-t", "16", "-an",
+                                "-vf", "scale=900:-2,fps=15" + deep_dive_build.lift_filter(luma), "-c:v", "libx264",
+                                "-preset", "veryfast", "-crf", "24", "-g", "1", "-pix_fmt", "yuv420p",
+                                "-movflags", "+faststart", tmp],
+                               check=True, timeout=180)
+                if os.path.getsize(tmp) < 50_000:
+                    return None
+                os.replace(tmp, path)
+            except (OSError, ValueError, requests.RequestException, subprocess.SubprocessError) as e:
+                print(f"stock clip failed for {query!r}: {e}", file=sys.stderr)
+                return None
+            finally:
+                for f in (raw, tmp):
+                    if os.path.exists(f):
+                        os.remove(f)
+        index[key] = clip_id
+        json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+        return name, clip_id
+    return None
 
 def voice_word_starts(audio, content_type, text):
     """When each word of `text` starts in the voiced audio (seconds), via speech-to-text, so the

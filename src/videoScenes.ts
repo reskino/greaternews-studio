@@ -31,7 +31,7 @@ export type Rect = { x: number; y: number; w: number; h: number };
 export type ScenePiece = Rect & { delayMs: number };
 /** The beat's photo / clip window: drawn every frame with a slow push-in. */
 // fade: the 'full' layout's edge-to-edge media, whose lower part melts into the dark slide.
-export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean };
+export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean; shade?: number };
 
 /**
  * hero / cta: `bitmap` is the whole slide (zoomed as one).
@@ -207,10 +207,16 @@ function fitCaption(ctx: Ctx, text: string, opts: { maxWidth: number; maxHeight:
   return { lines, fontSize, lineHeight: Math.round(fontSize * factor), height: Math.round(lines.length * fontSize * factor) };
 }
 
-function paintCaptionLine(ctx: Ctx, line: Word[], x: number, y: number, fontSize: number, accent: string) {
+function paintCaptionLine(ctx: Ctx, line: Word[], x: number, y: number, fontSize: number, accent: string, onPhoto = false) {
+  ctx.save();
   ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
+  if (onPhoto) { // text laid over a photo (the news card): a soft shadow keeps it readable on any picture
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = Math.round(fontSize * 0.25);
+    ctx.shadowOffsetY = Math.round(fontSize * 0.04);
+  }
   const space = ctx.measureText(' ').width;
   let cx = x;
   for (const word of line) {
@@ -218,6 +224,7 @@ function paintCaptionLine(ctx: Ctx, line: Word[], x: number, y: number, fontSize
     ctx.fillText(word.text, cx, y);
     cx += ctx.measureText(word.text).width + space;
   }
+  ctx.restore();
 }
 
 type Beat = { label: string; text: string };
@@ -233,14 +240,16 @@ function parseBeat(raw: string): Beat {
 
 // ---- story beats -------------------------------------------------------------------------------
 
-// The readable band of the frame: under the logo, above the platform's caption / buttons
-// (Reels covers roughly the bottom third), inside the side crop.
+// The readable band of the frame: under the logo, above the platform's caption / buttons, inside the
+// side crop. Reels guidance keeps captions within ~20-70% from the top (the page name and post text
+// cover the rest); the band ends at 72.5%, so the live caption's pill ends just under 71%. It used to
+// end at 68%, leaving the caption hard under the heading and the bottom third empty (owner, Dec 24).
 function safeZone(width: number, height: number) {
   const tall = isTall(width, height);
   const bug = bugRect(width, height);
   return {
     top: bug.y + bug.h + Math.round(tall ? height * 0.028 : width * 0.035),
-    bottom: tall ? height - Math.round(height * 0.32) : height - Math.round(width * 0.07),
+    bottom: tall ? height - Math.round(height * 0.275) : height - Math.round(width * 0.07),
     side: Math.round(width * 0.08),
   };
 }
@@ -311,7 +320,8 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
   const innerW = width - fullZone.side * 2;
   // The bottom of the readable band is kept for live subtitles (most people watch with the sound off).
   const subH = Math.round(width * (tall ? 0.16 : 0.12));
-  const subGap = Math.round(width * 0.025);
+  // A clear gap between the heading and the live caption, so the two don't read as one block.
+  const subGap = Math.round(width * (tall ? 0.06 : 0.025));
   const zone = { ...fullZone, bottom: fullZone.bottom - subH - subGap };
   const subRect: Rect = { x: fullZone.side, y: fullZone.bottom - subH, w: innerW, h: subH };
   const zoneH = zone.bottom - zone.top;
@@ -336,48 +346,60 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
     ? Math.round(Math.min(height * (tall ? 0.56 : 0.62), Math.max(width * 0.8, width * Math.min(1.25, mediaAspect))))
     : 0;
   const fullTextTop = Math.max(zone.top, Math.round(fullH * 0.78));
+  // 'framed' is a news card: the photo / footage fills the whole band in a rounded frame, with the label
+  // row and the heading over a dark shade at its foot (a TV lower third) and the live caption under the
+  // card. It used to be a short strip with the text below it, a quarter of the screen (owner, Dec 24:
+  // "improve on how the cards show the videos").
+  const card = Boolean(source) && layout === 'framed';
+  const cardPad = Math.round(width * 0.045);
 
   const fit = fitCaption(octx, beat.text, {
-    maxWidth: innerW,
+    maxWidth: card ? innerW - cardPad * 2 : innerW,
     maxHeight: layout === 'full'
       ? zone.bottom - fullTextTop - rowH - gapRow
-      : (source ? zoneH - minFrameH - gapFrame : zoneH) - rowH - gapRow,
-    baseFont: Math.round(width * (layout === 'full' ? 0.08 : source ? 0.074 : 0.092)),
+      : card
+        ? Math.round(zoneH * 0.45) - rowH - gapRow   // the text keeps to the lower part of the card
+        : (source ? zoneH - minFrameH - gapFrame : zoneH) - rowH - gapRow,
+    baseFont: Math.round(width * (layout === 'full' ? 0.08 : card ? 0.07 : source ? 0.074 : 0.092)),
     minFont: Math.round(width * 0.046),
-    maxLines: source ? 4 : 5,
+    maxLines: card ? 3 : source ? 4 : 5,
   });
   const textBlock = rowH + gapRow + fit.height;
 
   let frame: MediaFrame | undefined;
   let rowY: number;
+  let rowX = zone.side;
   if (source && layout === 'full') {
-    frame = { x: 0, y: 0, w: width, h: fullH, r: 0, photo, clip, fade: true };
     rowY = Math.max(fullTextTop, zone.bottom - textBlock);
+    // The media reaches down behind the label row, so its faded foot meets the text with no dark gap.
+    const reach = Math.round(Math.min(height * (tall ? 0.62 : 0.66), Math.max(fullH, rowY + rowH + gapRow)));
+    frame = { x: 0, y: 0, w: width, h: reach, r: 0, photo, clip, fade: true };
+  } else if (card) {
+    rowX = zone.side + cardPad;
+    rowY = zone.bottom - cardPad - textBlock;
+    // The shade starts a little above the label row and is darkest behind the heading.
+    const shade = Math.max(0.2, (rowY - zone.top - zoneH * 0.16) / zoneH);
+    frame = { x: zone.side, y: zone.top, w: innerW, h: zoneH, r: Math.round(width * 0.032), photo, clip, shade };
   } else if (source) {
+    // 'stacked': text first, the framed photo / footage under it.
     const want = innerW * Math.max(0.5625, Math.min(1, mediaAspect)); // 16:9 … 1:1, never a tall sliver
     const frameH = Math.round(Math.max(minFrameH, Math.min(want, zoneH - gapFrame - textBlock)));
     const group = frameH + gapFrame + textBlock;
     const top = Math.round(zone.top + Math.max(0, zoneH - group) * 0.4);
-    if (layout === 'stacked') {
-      // Text first, the framed photo / footage under it.
-      frame = { x: zone.side, y: top + textBlock + gapFrame, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
-      rowY = top;
-    } else {
-      frame = { x: zone.side, y: top, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
-      rowY = top + frameH + gapFrame;
-    }
+    frame = { x: zone.side, y: top + textBlock + gapFrame, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
+    rowY = top;
   } else {
     rowY = Math.round(zone.top + Math.max(0, zoneH - textBlock) * 0.42);
   }
 
   // Text layer: chip row, then the caption lines — each its own piece so they slide in in turn.
   const pieces: ScenePiece[] = [];
-  const rowRects = drawChipRow(octx, beat.label, index, count, zone.side, rowY, rowH, width, options.accent);
+  const rowRects = drawChipRow(octx, beat.label, index, count, rowX, rowY, rowH, width, options.accent);
   rowRects.forEach((r) => pieces.push({ ...r, delayMs: 0 }));
-  const textTop = rowY + rowH + gapRow;
+  const firstLine = rowY + rowH + gapRow;
   fit.lines.forEach((line, i) => {
-    const y = textTop + i * fit.lineHeight;
-    paintCaptionLine(octx, line, zone.side, y, fit.fontSize, options.accent);
+    const y = firstLine + i * fit.lineHeight;
+    paintCaptionLine(octx, line, rowX, y, fit.fontSize, options.accent, card);
     const pad = Math.round(fit.fontSize * 0.08);
     pieces.push({ x: 0, y: y - pad, w: width, h: fit.lineHeight, delayMs: STAGGER_MS * (i + 1) });
   });
@@ -422,15 +444,25 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
 // ---- live subtitles ------------------------------------------------------------------------------
 
 /** Groups of up to 3 words (and ~22 characters): one group on screen at a time. */
+// Words a caption group shouldn't end on ("HE BECAME A", "OF DOLLARS AND"): they lean on the next word.
+const LEANING = new Set(['a', 'an', 'the', 'of', 'to', 'in', 'on', 'at', 'for', 'and', 'or', 'but', 'nor', 'with',
+  'from', 'by', 'as', 'into', 'onto', 'over', 'under', 'about', 'after', 'before', 'than', 'like', 'his', 'her',
+  'its', 'their', 'our', 'your', 'my', 'this', 'that', 'these', 'those', 'is', 'was', 'are', 'were', 'be', 'been',
+  'has', 'have', 'had', 'will', 'would', 'can', 'could', 'not', 'no', 'very', 'more', 'most', 'mr', 'mrs', 'dr']);
+const leans = (word: string) => LEANING.has(word.toLowerCase().replace(/[^a-z]/g, ''));
+
 export function subtitleChunks(words: string[]): number[][] {
   const chunks: number[][] = [];
   let current: number[] = [];
   let chars = 0;
   words.forEach((word, i) => {
     if (current.length && (current.length >= 3 || chars + word.length > 22)) {
+      // Carry a trailing "a" / "of" / "and" into the next group, so each group reads as a phrase.
+      const carry: number[] = [];
+      while (current.length > 1 && carry.length < 2 && leans(words[current[current.length - 1]])) carry.unshift(current.pop() as number);
       chunks.push(current);
-      current = [];
-      chars = 0;
+      current = carry;
+      chars = carry.reduce((n, k) => n + words[k].length + 1, 0);
     }
     current.push(i);
     chars += word.length + 1;
@@ -511,12 +543,12 @@ export function drawSubtitle(ctx: CanvasRenderingContext2D, scene: VideoScene, l
 }
 
 /** The beat's photo / clip inside its rounded frame, with a slow push-in (p = 0…1 through the scene). */
-export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame, p: number, zoom: number, offsetX: number) {
+export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame, p: number, zoom: number, offsetX: number, punch = 0) {
   const source = frame.clip ? frame.clip.video : frame.photo;
   if (!source) return;
   const { w: sw, h: sh } = mediaSize(source);
   if (!sw || !sh) return;
-  const scale = Math.max(frame.w / sw, frame.h / sh) * (1 + zoom * 1.6 * easeOutCubic(clamp01(p)));
+  const scale = Math.max(frame.w / sw, frame.h / sh) * (1 + zoom * 1.6 * easeOutCubic(clamp01(p)) + punch);
   const dw = sw * scale;
   const dh = sh * scale;
   const x = frame.x + offsetX;
@@ -525,12 +557,23 @@ export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame,
   ctx.clip();
   // Photos anchor toward the top (faces); footage stays centred.
   ctx.drawImage(source, x + (frame.w - dw) / 2, frame.y + (frame.h - dh) * (frame.clip ? 0.5 : 0.3), dw, dh);
+  if (frame.shade !== undefined) {
+    // The news card's shade: clear at the top, darkest behind the label row and heading at its foot.
+    const from = frame.h * frame.shade;
+    const shade = ctx.createLinearGradient(0, frame.y + from, 0, frame.y + frame.h);
+    shade.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    shade.addColorStop(0.45, 'rgba(0, 0, 0, 0.58)');
+    shade.addColorStop(1, 'rgba(0, 0, 0, 0.86)');
+    ctx.fillStyle = shade;
+    ctx.fillRect(x, frame.y + from, frame.w, frame.h - from + 1);
+  }
   if (frame.fade) {
-    const fade = ctx.createLinearGradient(0, frame.y + frame.h * 0.5, 0, frame.y + frame.h);
+    const from = frame.h * 0.58;
+    const fade = ctx.createLinearGradient(0, frame.y + from, 0, frame.y + frame.h);
     fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
     fade.addColorStop(1, 'rgba(6, 6, 6, 1)');
     ctx.fillStyle = fade;
-    ctx.fillRect(x, frame.y + frame.h * 0.5, frame.w, frame.h * 0.5 + 1);
+    ctx.fillRect(x, frame.y + from, frame.w, frame.h - from + 1);
   }
   ctx.restore();
   if (frame.r === 0) return; // edge to edge: no outline

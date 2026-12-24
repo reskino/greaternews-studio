@@ -1,1 +1,80 @@
-[]
+[
+ {
+  "file": "km-investigations.mp3",
+  "label": "Investigations (newsroom)",
+  "mood": "newsroom",
+  "credit": "\"Investigations\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-cipher.mp3",
+  "label": "Cipher (newsroom)",
+  "mood": "newsroom",
+  "credit": "\"Cipher\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-floating-cities.mp3",
+  "label": "Floating Cities (newsroom)",
+  "mood": "newsroom",
+  "credit": "\"Floating Cities\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-movement-proposition.mp3",
+  "label": "Movement Proposition (breaking)",
+  "mood": "breaking",
+  "credit": "\"Movement Proposition\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-impact-prelude.mp3",
+  "label": "Impact Prelude (breaking)",
+  "mood": "breaking",
+  "credit": "\"Impact Prelude\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-deliberate-thought.mp3",
+  "label": "Deliberate Thought (documentary)",
+  "mood": "documentary",
+  "credit": "\"Deliberate Thought\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-digital-lemonade.mp3",
+  "label": "Digital Lemonade (tech)",
+  "mood": "tech",
+  "credit": "\"Digital Lemonade\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-lightless-dawn.mp3",
+  "label": "Lightless Dawn (calm)",
+  "mood": "calm",
+  "credit": "\"Lightless Dawn\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-heartbreaking.mp3",
+  "label": "Heartbreaking (calm)",
+  "mood": "calm",
+  "credit": "\"Heartbreaking\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-dreamer.mp3",
+  "label": "Dreamer (lofi)",
+  "mood": "lofi",
+  "credit": "\"Dreamer\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-inspired.mp3",
+  "label": "Inspired (uplift)",
+  "mood": "uplift",
+  "credit": "\"Inspired\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-life-of-riley.mp3",
+  "label": "Life of Riley (uplift)",
+  "mood": "uplift",
+  "credit": "\"Life of Riley\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ },
+ {
+  "file": "km-pamgaea.mp3",
+  "label": "Pamgaea (afro)",
+  "mood": "afro",
+  "credit": "\"Pamgaea\" by Kevin MacLeod (incompetech.com), CC BY 4.0"
+ }
+]

@@ -17,6 +17,8 @@ public/music/*.mp3
 public/music/*.m4a
 public/music/*.wav
 public/music/*.ogg
+# The Kevin MacLeod tracks are CC BY 4.0 (sharing allowed with credit), so the web studio gets them too.
+!public/music/km-*.mp3
 
 # API key dropped in by hand - the key itself lives in secrets.json
 content/greaternews_api.txt
