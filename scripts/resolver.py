@@ -30,6 +30,7 @@ from claude_client import api_key as claude_api_key
 from claude_client import ClaudeUnavailable, claude_research
 from groq_client import GroqUnavailable, groq_json, groq_research  # the fallback provider
 from speakable import heard_coverage, speakable, word_starts  # numbers spelled out + spoken-words check
+from kokoro_tts import DEFAULT_VOICE as DEFAULT_KOKORO_VOICE, VOICE_RE as KOKORO_VOICE_RE, kokoro_wav  # offline backup voice
 
 # Windows consoles default to cp1252, which can't print some characters.
 if hasattr(sys.stdout, "reconfigure"):
@@ -324,6 +325,20 @@ def groq_tts(text, key, model, voice):
     return out.getvalue()
 
 
+def kokoro_tts(text, voice):
+    """The PC's own offline voice (Kokoro, the backup when Groq's voice fails), kept on disk like
+    Groq's lines: the supervisor's repairs re-render a video, and then reuse it instead of voicing
+    the whole narration again (about 30 s of work on this PC)."""
+    import hashlib
+    os.makedirs(TTS_CACHE, exist_ok=True)
+    path = os.path.join(TTS_CACHE, "k" + hashlib.sha1(f"kokoro|{voice}|{text}".encode("utf-8")).hexdigest()[:19] + ".wav")
+    if os.path.exists(path) and os.path.getsize(path) > 1000:
+        return open(path, "rb").read()
+    wav = kokoro_wav(text, voice)
+    open(path, "wb").write(wav)
+    return wav
+
+
 # Returns (audio_bytes, content_type, None) on success, or (None, None, error_message) on failure.
 # `name` optionally overrides the specific voice within the engine (e.g. a Groq/Orpheus voice).
 def synthesize(text, voice, name=""):
@@ -335,6 +350,10 @@ def synthesize(text, voice, name=""):
         if not key:
             return None, None, "no elevenlabs.api_key in secrets.json"
         return elevenlabs_tts(text, key, name or conf.get("voice_id") or DEFAULT_ELEVEN_VOICE), "audio/mpeg", None
+    if voice == "kokoro":   # offline, no key and no allowance; a Groq name like "austin" means the default
+        conf = secrets.get("kokoro", {})
+        pick = name if KOKORO_VOICE_RE.fullmatch(name or "") else (conf.get("voice") or DEFAULT_KOKORO_VOICE)
+        return kokoro_tts(text, pick), "audio/wav", None
     if voice == "groq":
         conf = secrets.get("groq", {})
         key = conf.get("api_key") or os.environ.get("GROQ_API_KEY")

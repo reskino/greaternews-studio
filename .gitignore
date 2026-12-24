@@ -25,3 +25,7 @@ content/greaternews_api.txt
 
 # Your own footage for the videos (big files, and not ours to publish elsewhere) - stays on this PC
 footage/
+
+# Local voice models and their Python sandbox (large, machine-specific)
+models/
+tools/

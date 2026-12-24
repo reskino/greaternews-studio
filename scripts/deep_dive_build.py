@@ -34,6 +34,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from speakable import heard_coverage, speakable, word_starts  # noqa: E402  numbers spelled out for the voice + spoken-words check
+from kokoro_tts import DEFAULT_VOICE as KOKORO_VOICE, kokoro_wav  # noqa: E402  the PC's own offline voice (backup)
 
 SECRETS = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))
 OUT_DIR = os.path.join(ROOT, "content", "deep-dive")
@@ -191,21 +192,39 @@ def approx_words(text, total):
     return out
 
 
-def synthesize(text, path, voice, groq_voice=None):
-    """ElevenLabs (word-accurate) -> Groq voice -> offline Windows voice. Never hard-fails on TTS."""
-    if voice == "elevenlabs":
-        try:
-            chars, starts, ends = eleven_timestamps(text, path)
-            return words_from_alignment(chars, starts, ends)
-        except Exception as e:
-            print(f"  (ElevenLabs unavailable: {str(e)[:50]} -> Groq voice)")
-    try:
+def voice_one(engine, text, path, groq_voice=None):
+    """One chapter in one engine -> the audio at `path` and each word's timing. Raises when it can't."""
+    if engine == "elevenlabs":   # word-accurate timings straight from ElevenLabs
+        chars, starts, ends = eleven_timestamps(text, path)
+        return words_from_alignment(chars, starts, ends)
+    if engine == "groq":
         groq_tts_checked(text, path, groq_voice)
-    except Exception as e:
-        print(f"  (Groq voice unavailable: {str(e)[:70]} -> offline Windows voice)")
+    elif engine == "kokoro":     # the PC's own voice (owner's pick, Dec 24): no allowance, no internet
+        with open(path, "wb") as handle:
+            handle.write(kokoro_wav(speakable(text), SECRETS.get("kokoro", {}).get("voice") or KOKORO_VOICE))
+    else:                        # last resort: the built-in Windows voice
         windows_tts(text, path)
         return approx_words(text, duration(path))
     return heard_words(text, path) or approx_words(text, duration(path))
+
+
+def voice_chapters(chapters, work, voice, groq_voice=None):
+    """Every chapter's audio file and word timings, ALL in one voice: ElevenLabs (when chosen) -> Groq ->
+    Kokoro -> Windows. When a voice fails part-way, every chapter is re-voiced with the next one, so a
+    Deep Dive never changes voice in the middle. Never hard-fails on the voice."""
+    paths = [os.path.join(work, f"v{i:02d}.mp3") for i in range(len(chapters))]
+    engines = (["elevenlabs"] if voice == "elevenlabs" else []) + ["groq", "kokoro", "windows"]
+    for engine in engines:
+        try:
+            out = [(path, voice_one(engine, ch["say"], path, groq_voice)) for ch, path in zip(chapters, paths)]
+            if engine != engines[0]:
+                print(f"  voice: every chapter read by the {engine} voice")
+            return out, engine
+        except Exception as e:
+            if engine == "windows":
+                raise
+            print(f"  ({engine} voice unavailable: {str(e)[:70]} -> the next voice reads every chapter)")
+    raise RuntimeError("no voice")
 
 
 def heard_words(text, path):
@@ -1147,9 +1166,9 @@ def build(spec):
     if chapters and "greaternews" not in chapters[-1]["say"].lower():
         chapters[-1]["say"] = chapters[-1]["say"].rstrip().rstrip(".") + ". " + sign_off
 
+    voiced, spec["voice_used"] = voice_chapters(chapters, work, voice, groq_voice)
     for i, ch in enumerate(chapters):
-        mp3 = os.path.join(work, f"v{i:02d}.mp3")
-        words = synthesize(ch["say"], mp3, voice, groq_voice)
+        mp3, words = voiced[i]
         write_ass(digitize_words(words), os.path.join(work, f"cap{i:02d}.ass"), cap_style)
         dur = duration(mp3) + 0.4
 

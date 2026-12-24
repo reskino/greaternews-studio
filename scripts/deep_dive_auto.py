@@ -102,6 +102,12 @@ def run(publish=True, log=print):
     spec = json.load(open(SPEC, encoding="utf-8"))
     result = {"topic": topic, "slug": slug, "title": (spec.get("cover") or {}).get("headline") or topic,
               "duration": duration, "caption": (spec.get("post") or {}).get("caption", "")}
+    used = re.search(r"voice: every chapter read by the (\w+) voice", out)   # deep_dive_build's fallback line
+    if used:
+        result["voice"] = {"kokoro": "the usual voice failed, so the PC's own voice (Kokoro Heart) read it",
+                           "groq": "ElevenLabs failed, so the Groq voice read it",
+                           "windows": "every other voice failed, so the built-in Windows voice read it: listen before it goes live",
+                           }.get(used.group(1), f"read by the {used.group(1)} voice")
     gate = []
     if code != 0 or not m:
         gate.append("the video did not build")

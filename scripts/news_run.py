@@ -162,7 +162,7 @@ def port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py", "deep_dive_build.py")  # resolver imports deep_dive_build for b-roll
+HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py", "deep_dive_build.py", "kokoro_tts.py")  # resolver imports deep_dive_build for b-roll
 
 
 def refresh_helper():
@@ -282,9 +282,23 @@ def music_credit(label, it):
     return str((report.get("music") or {}).get("credit") or "").strip()
 
 
+def voice_failure_reason(error):
+    """Why a video's usual voice failed, in plain words for the run report."""
+    e = str(error or "")
+    if "429" in e:
+        return "Groq's daily voice allowance is used up"
+    m = re.search(r"failed on all keys: (\d{3})", e)
+    if m:
+        return f"Groq's voice refused it on every key (error {m.group(1)})"
+    if "timed out" in e.lower() or "timeout" in e.lower():
+        return "the voice took too long"
+    return re.sub(r"^(Error:\s*|no voiceover\s*—\s*)+", "", e)[:90] or "voice failed"
+
+
 def music_edition_notes(label, notes):
-    """Say which videos are the music edition: the voice failed, so the renderer made the slides with
-    read-along captions over music instead of posting a silent photo (Dec 24)."""
+    """Say which videos lost their usual voice: the PC's own backup voice (Kokoro) read them, or, when
+    that failed too, they are the music edition (read-along captions over music) instead of a silent
+    photo post (Dec 24)."""
     folder = os.path.join(CONTENT, label, "assets")
     try:
         names = sorted(n for n in os.listdir(folder) if n.endswith(".render.json"))
@@ -295,8 +309,11 @@ def music_edition_notes(label, notes):
             report = json.load(open(os.path.join(folder, name), encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if report.get("edition") == "music":
-            why = re.sub(r"^Error:\s*", "", str(report.get("voiceError") or "voice failed"))[:90]
+        why = voice_failure_reason(report.get("voiceError"))
+        if report.get("backupVoice"):
+            notes.append(f"Backup voice for '{report.get('slug', name[:-12])}': {why}, "
+                         "so the PC's own voice (Kokoro Heart) read it.")
+        elif report.get("edition") == "music":
             notes.append(f"Music edition for '{report.get('slug', name[:-12])}': no voice ({why}), "
                          "so it posts with read-along captions over music instead of as a photo.")
 
@@ -406,11 +423,12 @@ def voice_stats(notes, days=7):
                 except requests.RequestException:
                     n = None
                 try:
-                    edition = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"),
-                                             encoding="utf-8")).get("edition")
+                    report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"),
+                                            encoding="utf-8"))
                 except (OSError, ValueError):
-                    edition = None
-                who = "music only" if edition == "music" else voice_of.get(slug)
+                    report = {}
+                who = ("music only" if report.get("edition") == "music"
+                       else "backup voice (Kokoro)" if report.get("backupVoice") else voice_of.get(slug))
                 if isinstance(n, int) and who:
                     views.setdefault(who, []).append(n)
     if views:
@@ -761,6 +779,9 @@ def finish(a, label, items, problems, notes, dd, mark_done, sup=None):
                         + (f"goes live {when_local(dd.get('scheduledFor'))} GMT" if dd.get("scheduledFor") else "built, not posted"))
             if dd.get("caption"):
                 body.append(f"  “{dd['caption'][:160]}”")
+            if dd.get("voice"):
+                body.append(f"  Voice: {dd['voice']}.")
+            body += [f"  • {n}" for n in (dd.get("notes") or [])[:4]]   # the supervisor's warnings (not holds)
         if problems:
             body.append("")
             body.append("Problems:")

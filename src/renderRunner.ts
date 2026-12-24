@@ -99,7 +99,7 @@ type CardSpec = {
   motion?: 'subtle' | 'dynamic' | 'minimal';
   sound?: VideoSound;
   music?: string; // a track in public/music/ (file name) or a full URL — overrides the synth bed
-  voice?: 'none' | 'google' | 'elevenlabs' | 'groq';
+  voice?: 'none' | 'google' | 'elevenlabs' | 'groq' | 'kokoro';
   voiceName?: string;
 };
 
@@ -176,6 +176,7 @@ type RenderReport = {
   music?: { file: string; credit: string }; // the bed under the voice, and the credit its licence asks for
   edition?: 'music'; // no voice: read-along captions over the music (the supervisor skips the voice check)
   voiceError?: string; // why the voice failed, for the run report
+  backupVoice?: 'kokoro'; // the card's own voice failed and the PC's offline voice read it instead
 };
 
 // One stuck video (headless MediaRecorder can wedge) must never block the rest of the batch.
@@ -462,7 +463,24 @@ async function run() {
           // (owner, Dec 24: "some images can also have sound to attract viewership"). Without a music
           // track the post still falls back to its card image: never a silent video.
           let saved = false;
-          if (/no voiceover/.test(String(error)) && musicUrl) {
+          // First the PC's own offline voice (Kokoro "Heart", owner's pick, Dec 24): no allowance and no
+          // internet, so a used-up Groq allowance still gives a voiced video. The helper picks the voice.
+          if (/no voiceover/.test(String(error)) && card.voice && card.voice !== 'none' && card.voice !== 'kokoro') {
+            log(`${card.slug}: ${card.voice} voice failed (${String(error).slice(0, 90)}) - backup voice (Kokoro)`);
+            try {
+              const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: 'kokoro', hook: card.hook, question: card.question, requireVoice: true }, progress), hasClips ? 420_000 : 360_000);
+              await upload(`${card.slug}_9x16.${extension}`, blob);
+              rendered += 1;
+              report.files.push(`${card.slug}_9x16.${extension}`);
+              report.backupVoice = 'kokoro';
+              report.voiceError = String(error).slice(0, 200);
+              saved = true;
+              log(`✓ ${card.slug}_9x16.${extension} backup voice (${Math.round(blob.size / 1024)} KB)`, 'ok');
+            } catch (again) {
+              report.errors.push(`backup voice: ${String(again).slice(0, 200)}`);
+            }
+          }
+          if (!saved && /no voiceover/.test(String(error)) && musicUrl) {
             log(`${card.slug}: no voice (${String(error).slice(0, 90)}) - making the music edition`);
             try {
               const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: 'none', hook: card.hook, question: card.question, readAlong: true }, progress), hasClips ? 300_000 : 240_000);

@@ -16,7 +16,7 @@ export type VideoExportResult = {
 };
 
 export type VideoMotion = 'subtle' | 'dynamic' | 'minimal';
-export type VideoVoice = 'none' | 'google' | 'elevenlabs' | 'groq';
+export type VideoVoice = 'none' | 'google' | 'elevenlabs' | 'groq' | 'kokoro'; // kokoro: the PC's own offline voice (helper only)
 
 export type VideoConfig = {
   scenes?: string[];
@@ -169,7 +169,9 @@ type Voiceover = { buffer: AudioBuffer; starts: number[] | null };
 // helper also sends when each word starts (X-Word-Times, ms), so captions follow the real voice.
 async function fetchVoiceover(voice: VideoVoice, text: string, voiceName?: string): Promise<Voiceover | null> {
   const nameParam = voiceName ? `&name=${encodeURIComponent(voiceName)}` : '';
-  const response = await fetch(`${TTS_URL}?voice=${voice}${nameParam}&times=1&text=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(90000) });
+  // The offline voice is made on this PC's processor: about real time, so ~50 s for a full narration.
+  const limitMs = voice === 'kokoro' ? 240000 : 90000;
+  const response = await fetch(`${TTS_URL}?voice=${voice}${nameParam}&times=1&text=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(limitMs) });
   if (!response.ok) {
     throw new Error(`voice ${response.status}: ${(await response.text().catch(() => '')).slice(0, 160)}`);
   }
