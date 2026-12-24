@@ -209,7 +209,7 @@ export default {
                 body: JSON.stringify({
                     model: env.GROQ_TTS_MODEL || 'canopylabs/orpheus-v1-english',
                     input: text,
-                    voice: voiceName || env.GROQ_TTS_VOICE || 'diana',
+                    voice: voiceName || env.GROQ_TTS_VOICE || 'austin',
                     response_format: 'wav',
                 }),
             });

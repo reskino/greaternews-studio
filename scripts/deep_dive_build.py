@@ -6,7 +6,7 @@ Approved spec (chapters: narration + a visual) -> vertical explainer:
   subjects (a Ghana Shell station, a Strait map) resolve; b-roll comes from Pexels video.
 - "clip" chapters use REAL news footage when a free-to-reuse copy exists (Wikimedia Commons:
   public-domain DVIDS/VOA/White House video, CC-licensed clips) or a file you supply; otherwise a still.
-  Credits go on screen and into <slug>_credits.json for the post text.
+  Footage credits go into <slug>_credits.json for the post text (none on screen since Dec 21).
 - Brand header on top: GREATERNEWS wordmark + the real GN logo in a rounded badge (like the cards),
   placed below the phone notch / Reels top bar (SAFE_TOP).
 - No on-screen sources card (sources go in the post text).
@@ -99,7 +99,7 @@ def eleven_timestamps(text, mp3_path):
 def groq_tts(text, path, voice_name=None):
     c = SECRETS["groq"]
     keys = [k for k in (c.get("api_keys") or [c.get("api_key")]) if k]
-    voice = voice_name or c.get("tts_voice", "hannah")
+    voice = voice_name or c.get("tts_voice", "austin")
     last_err = None
     for ki, key in enumerate(keys):
         for attempt in range(3):
@@ -1121,7 +1121,8 @@ def build(spec):
             start = clip["start"] if clip["start"] is not None else _clip_start(duration(asset), dur)
             vin = ["-ss", f"{float(start):.2f}", "-stream_loop", "-1", "-i", asset]
             bg_fc, label_y = clip_layout(asset)
-            overlay = overlay_with_label(brand, clip["label"], label_y, os.path.join(work, f"ovl{i:02d}.png"))
+            # No credit tag on screen (owner, Dec 21); every clip is credited in the post text (_credits.json).
+            overlay = overlay_with_label(brand, "", label_y, os.path.join(work, f"ovl{i:02d}.png"))
         elif kind == "broll" and asset:
             vin = ["-stream_loop", "-1", "-i", asset]
             bg_fc = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[bg]"

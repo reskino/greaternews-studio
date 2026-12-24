@@ -29,7 +29,7 @@ async function stockClip(query: string, line: string, used: Set<string>): Promis
   const video = await loadClipVideo(url).catch(() => null);
   if (!video) return null;
   if (id) used.add(String(id));
-  return { video, label: label || 'Illustrative footage', start: 0 };
+  return { video, label: label || 'Pexels stock', start: 0 };
 }
 
 // The real music tracks in public/music/ (tracks.json with a "mood" per track), read once per render.
@@ -334,7 +334,7 @@ async function run() {
                 const clip = await withTimeout(findBestClip(query, { strict: true, used: usedClips }), 45_000).catch(() => null);
                 if (clip) {
                   log(`${card.slug}: beat clip "${query}" — ${clip.title} (${clip.label})`, 'ok');
-                  return { video: clip.video, label: clip.label, start: clip.start };
+                  return { video: clip.video, label: clip.label, start: clip.start, credit: clip.credit };
                 }
               }
               const best = await withTimeout(findBestPhoto(query), 45_000).catch(() => null);
@@ -350,7 +350,7 @@ async function run() {
             const media = beatPhotos[index];
             const query = card.photoQueries[index] ?? '';
             if (isBeatClip(media)) {
-              report.beats.push({ query, kind: 'clip', credit: media.label });
+              report.beats.push({ query, kind: 'clip', credit: media.credit ?? media.label }); // "by · licence · page": credited in the post text when the licence asks
               continue;
             }
             if (!media) {

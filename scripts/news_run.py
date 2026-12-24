@@ -22,7 +22,10 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
+
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_client import ClaudeUnavailable, claude_research, last_json_block, run_claude_cli  # noqa: E402
@@ -239,6 +242,110 @@ def fallback_to_images(label, notes):
             json.dump(queue, h, indent=2, ensure_ascii=False)
 
 
+NO_CREDIT_NEEDED = ("public domain", "pd", "cc0", "cc zero", "no restrictions")
+
+
+def footage_credits(label, it):
+    """Credits the post text owes for the news footage in this item's video: Commons clips under a
+    licence that asks for attribution (CC BY / BY-SA). Pexels stock and public-domain footage need none.
+    Videos show no credit tag since Dec 21 (owner: remove 'Illustrative footage · Pexels' "or any other")."""
+    vid = it.get("video") or ""
+    slug = os.path.basename(vid).rsplit("_9x16", 1)[0]
+    try:
+        report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for beat in report.get("beats", []):
+        if beat.get("kind") != "clip" or not beat.get("credit"):
+            continue
+        parts = [x.strip() for x in str(beat["credit"]).split(" · ")]
+        by, lic = (parts + ["", ""])[:2]
+        if by.upper().startswith(("VIDEO:", "FILE")):   # an old report that kept the on-screen label
+            continue
+        if not lic or lic.lower() in NO_CREDIT_NEEDED or lic.lower().startswith("pd"):
+            continue
+        line = f"{by} ({lic}), Wikimedia Commons"
+        if line not in out:
+            out.append(line)
+    return out
+
+
+def add_footage_credits(label, notes):
+    """Write the footage credits a licence requires into each pending Facebook post, under its sources."""
+    p = os.path.join(CONTENT, f"queue_{label}.json")
+    try:
+        queue = json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    changed = False
+    for it in queue.get("items", []):
+        if it.get("platform") != "facebook" or it.get("status", "pending") != "pending" or not it.get("video"):
+            continue
+        credits = footage_credits(label, it)
+        text = it.get("text") or ""
+        if not credits or "🎥 Footage:" in text:
+            continue
+        line = "🎥 Footage: " + "; ".join(credits)
+        lines = text.split("\n")
+        at = next((i + 1 for i, ln in enumerate(lines) if ln.strip().startswith("(Source:")), len(lines))
+        lines.insert(at, line)
+        it["text"] = "\n".join(lines)
+        changed = True
+        notes.append(f"Footage credit added to '{headline_of(it)[:50]}': {'; '.join(credits)[:120]}")
+    if changed:
+        with open(p, "w", encoding="utf-8", newline="\n") as h:
+            json.dump(queue, h, indent=2, ensure_ascii=False)
+
+
+PUBLIC_CONTROL_REEL = "1605362597907956"   # posted by hand in July 2026 and known to be public
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+
+def _plays_logged_out(video_id):
+    """Does Facebook's public embed hand a logged-out visitor a playable video? None = couldn't tell."""
+    url = ("https://www.facebook.com/plugins/video.php?show_text=false&width=300&href="
+           + urllib.parse.quote(f"https://www.facebook.com/reel/{video_id}/", safe=""))
+    try:
+        html = requests.get(url, headers={"User-Agent": BROWSER_UA}, timeout=30).text
+    except requests.RequestException:
+        return None
+    return "hd_src" in html or "sd_src" in html
+
+
+def public_check(problems, notes):
+    """Are the automation's posts public? From Aug to Dec 2026 the "GreaterNews Publisher" app sat in
+    Facebook's Development mode, where an app's posts are shown only to people with a role on the app,
+    and nobody noticed for four months (views 0-11). Each run now plays the newest app-made video as a
+    logged-out visitor, next to a hand-posted Reel as a control (so a Facebook block isn't a false alarm)."""
+    try:
+        fb = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))["facebook"]
+        posts = requests.get(f"https://graph.facebook.com/v21.0/{fb['page_id']}/posts", timeout=30, params={
+            "access_token": fb["page_token"], "limit": 25,
+            "fields": "created_time,application,attachments{media_type,target{id}}"}).json().get("data", [])
+    except (OSError, ValueError, KeyError, requests.RequestException) as e:
+        notes.append(f"Public check skipped ({str(e)[:60]}).")
+        return
+    latest = None
+    for post in posts:   # newest first; only posts already live (scheduled ones aren't listed here)
+        att = ((post.get("attachments") or {}).get("data") or [{}])[0]
+        if (post.get("application") or {}).get("name") == "GreaterNews Publisher" and att.get("media_type") == "video":
+            latest = (att.get("target") or {}).get("id")
+            break
+    if not latest:
+        notes.append("Public check skipped (no live automated video yet).")
+        return
+    ours, control = _plays_logged_out(latest), _plays_logged_out(PUBLIC_CONTROL_REEL)
+    if ours:
+        notes.append("Public check: the newest automated video plays for logged-out visitors ✓")
+    elif control and ours is False:
+        problems.append("POSTS ARE NOT PUBLIC: the newest automated video doesn't play for logged-out visitors "
+                        "(a hand-posted Reel does). Check developers.facebook.com → GreaterNews Publisher → "
+                        "App Mode must be Live.")
+    else:
+        notes.append("Public check inconclusive (Facebook didn't serve the test video).")
+
+
 def fb_link(post_id):
     return f"https://www.facebook.com/{post_id}" if post_id else ""
 
@@ -422,6 +529,7 @@ def main():
         else:
             notes.append("No new stories cleared the verification bar.")
         fallback_to_images(label, notes)
+        add_footage_credits(label, notes)   # licence credits in the text; none on the video
         # The duty editor checks every post before anything is scheduled: real photo, files, sound,
         # complete text, card and caption agree, no repeats — then Claude looks at each card. What it
         # can't repair is held (status "held"), and publish.py only posts "pending" items.
@@ -460,6 +568,7 @@ def main():
 
     # The slot counts as done once its stories exist and posting was attempted — a later retry or
     # catch-up then won't research or post again. A failed research leaves it open for a retry.
+    public_check(problems, notes)
     return finish(a, label, items, problems, notes, dd, mark_done=ok, sup=sup)
 
 

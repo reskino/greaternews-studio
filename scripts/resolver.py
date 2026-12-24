@@ -44,7 +44,7 @@ ALLOWED_ORIGINS = {"https://reskino.github.io"}  # the live studio (GitHub Pages
 DEFAULT_GOOGLE_VOICE = "en-GB-Neural2-B"
 DEFAULT_ELEVEN_VOICE = "cjVigY5qzO86Huf0OWal"  # ElevenLabs "Eric" — premade, usable on the free tier
 DEFAULT_GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english"  # Groq Orpheus TTS (needs one-time terms acceptance)
-DEFAULT_GROQ_TTS_VOICE = "diana"  # valid Orpheus voices: autumn diana hannah austin daniel troy
+DEFAULT_GROQ_TTS_VOICE = "austin"  # valid Orpheus voices: autumn diana hannah austin daniel troy
 
 # System prompt for drafting the video script: a short on-screen caption + a fuller spoken sentence
 # + a photo subject, per beat.
@@ -617,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
             name, clip_id = found
             print(f"  stock clip for '{query}': {name}", flush=True)
             self._send(200, {"url": f"http://127.0.0.1:{PORT}/stockfile/{name}", "id": clip_id,
-                             "label": "Illustrative footage · Pexels"})
+                             "label": "Pexels stock"})   # not shown on the video; Pexels needs no credit
             return
 
         if parsed.path.startswith("/stockfile/"):   # with byte ranges, so the video element can seek

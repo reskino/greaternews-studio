@@ -151,7 +151,7 @@ export default function CardDesigner({
   const [videoSound, setVideoSound] = useState<string>('none'); // a SOUND_LABELS key or a `track:<file>` id (generated tones sounded like a hum: default voice only)
   const [musicTracks, setMusicTracks] = useState<MusicTrack[]>([]);
   const [videoVoice, setVideoVoice] = useState<VideoVoice>('none');
-  const [groqVoiceName, setGroqVoiceName] = useState('hannah'); // Orpheus voice when videoVoice==='groq'
+  const [groqVoiceName, setGroqVoiceName] = useState('austin'); // Orpheus voice when videoVoice==='groq' (male, like the July videos that got 150-450 views)
   const [previewingSound, setPreviewingSound] = useState(false);
   const previewCtxRef = useRef<AudioContext | null>(null);
   const [format, setFormat] = useState<CardFormat>('portrait');

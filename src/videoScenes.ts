@@ -24,7 +24,7 @@ type Ctx = CanvasRenderingContext2D & { letterSpacing?: string };
 
 export type SceneKind = 'hero' | 'beat-photo' | 'beat-brand' | 'beat-clip' | 'cta';
 /** Real news footage for a beat (see newsClips.ts): played inside the beat's media frame. */
-export type BeatClip = { video: HTMLVideoElement; label: string; start: number };
+export type BeatClip = { video: HTMLVideoElement; label: string; start: number; credit?: string }; // label: logs only, never drawn
 export type BeatMedia = HTMLImageElement | BeatClip | null;
 export type Rect = { x: number; y: number; w: number; h: number };
 /** A region of a scene's text layer that animates in on its own (staggered entrance). */
@@ -286,25 +286,6 @@ function drawChipRow(ctx: Ctx, label: string, index: number, count: number, x: n
   return rects;
 }
 
-function drawCreditTag(ctx: Ctx, label: string, frame: Rect, width: number): Rect {
-  const fontSize = Math.round(width * 0.02);
-  ctx.font = `600 ${fontSize}px ${FONT_STACK}`;
-  const text = label.length > 60 ? `${label.slice(0, 59)}…` : label;
-  const padX = Math.round(fontSize * 0.6);
-  const tagW = Math.min(frame.w - 2 * padX, ctx.measureText(text).width + padX * 2);
-  const tagH = Math.round(fontSize * 1.8);
-  const x = frame.x + padX;
-  const y = frame.y + frame.h - tagH - padX;
-  roundRect(ctx, x, y, tagW, tagH, Math.round(tagH * 0.32));
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, x + padX, y + tagH / 2 + 1, tagW - padX * 2);
-  return { x, y, w: tagW, h: tagH };
-}
-
 function drawBackdropGlow(ctx: Ctx, width: number, height: number, strength: number) {
   const glow = ctx.createRadialGradient(width * 0.5, height * 0.3, 0, width * 0.5, height * 0.3, width * 0.8);
   glow.addColorStop(0, `rgba(243, 196, 87, ${strength})`);
@@ -377,9 +358,9 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
     const pad = Math.round(fit.fontSize * 0.08);
     pieces.push({ x: 0, y: y - pad, w: width, h: fit.lineHeight, delayMs: STAGGER_MS * (i + 1) });
   });
-  if (clip?.label && frame) {
-    pieces.push({ ...drawCreditTag(octx, clip.label, frame, width), delayMs: 0 });
-  }
+  // No credit tag on the footage (owner, Dec 21: "illustrative footage, Pexels or any other needs to be
+  // removed"). Pexels and public-domain footage need no credit; a licence that does (CC BY on Commons)
+  // is credited in the post text instead (news_run.add_footage_credits, Deep Dive _credits.json).
 
   // Backdrop: the beat's own photo, blurred and darkened (clips get the same treatment live, per
   // frame — so this layer is only the tint), plus a soft shadow under the frame.
