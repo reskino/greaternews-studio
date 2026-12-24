@@ -127,7 +127,7 @@ export default function CardDesigner({
   const [footer, setFooter] = useState(() => initialParam('footer', ''));
   const [handle, setHandle] = useState(defaultHandle);
   const [accent, setAccent] = useState('#f3c457');
-  const [dim, setDim] = useState(0.2);
+  const [dim, setDim] = useState(0.08);
   const [textShift, setTextShift] = useState(() => initialNumber('shift', 0));
   // Optional fuller story text the drafter reads to write a richer script.
   const [storyDetails, setStoryDetails] = useState('');

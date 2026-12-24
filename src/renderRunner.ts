@@ -310,7 +310,10 @@ async function run() {
         footer: [card.footer ?? '', photoCredit].filter(Boolean).join('  ·  '),
         handle: card.handle ?? '@GreaterNews · News You Can Trust',
         accent: card.accent ?? '#f3c457',
-        dim: card.dim ?? 0.2,
+        // Writers give dim on a 0.3 (normal) to 0.6 (sombre) scale. The text sits on the panel under the
+        // photo, so the photo itself needs little darkening: owner, Dec 24, "it makes the cards a little
+        // dark". 0.3 -> 0.06, 0.4 -> 0.12, 0.5 -> 0.18, 0.6 and up -> 0.22.
+        dim: Math.min(0.22, Math.max(0, ((card.dim ?? 0.3) - 0.2) * 0.6)),
         headlineShift: card.headlineShift ?? 0,
         style: card.cardStyle ?? rotationFor(spec.date, cardIndex).style,
         beatLayout: card.videoLayout ?? rotationFor(spec.date, cardIndex).beatLayout,

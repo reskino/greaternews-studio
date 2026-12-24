@@ -507,11 +507,12 @@ function drawBase(ctx: CanvasCtx, width: number, height: number, photoHeight: nu
     return; // a hard edge: the accent band (drawBrandStrip) sits right on the photo
   }
 
-  const fade = ctx.createLinearGradient(0, photoHeight * 0.5, 0, photoHeight);
+  // Only the lowest part of the photo melts into the panel (it began halfway down, darkening half the photo).
+  const fade = ctx.createLinearGradient(0, photoHeight * 0.64, 0, photoHeight);
   fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
   fade.addColorStop(1, 'rgba(6, 6, 6, 1)');
   ctx.fillStyle = fade;
-  ctx.fillRect(0, photoHeight * 0.5, width, photoHeight * 0.5 + 2);
+  ctx.fillRect(0, photoHeight * 0.64, width, photoHeight * 0.36 + 2);
 }
 
 function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
