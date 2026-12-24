@@ -150,3 +150,21 @@ describe('usableLicense', () => {
     expect(usableLicense('CC0')).toBe(true);
   });
 });
+
+describe('articleNamedByQuery', () => {
+  it('accepts an article the query names', async () => {
+    const { articleNamedByQuery } = await import('../imageSearch');
+    expect(articleNamedByQuery('Kyiv', 'Kyiv skyline, Ukraine')).toBe(true);
+    expect(articleNamedByQuery('Bank of Ghana', 'Bank of Ghana headquarters, Accra')).toBe(true);
+    expect(articleNamedByQuery('Kofi Adams', 'Kofi Adams Ghana Minister for Sports')).toBe(true);
+    expect(articleNamedByQuery('Ministry of Finance (Ghana)', 'Ministry of Finance, Accra, Ghana')).toBe(true);
+    expect(articleNamedByQuery('Aden Duale', 'Aden Duale Kenyan politician')).toBe(true);
+  });
+
+  it('refuses an article about something else (the Dec 24 lion photo)', async () => {
+    const { articleNamedByQuery } = await import('../imageSearch');
+    expect(articleNamedByQuery('Nairobi National Park', 'Nairobi skyline, Kenya')).toBe(false);
+    expect(articleNamedByQuery('Wildlife of Kenya', 'Nairobi skyline, Kenya')).toBe(false);
+    expect(articleNamedByQuery('Kofi Annan', 'Kofi Adams Ghana Minister for Sports')).toBe(false);
+  });
+});

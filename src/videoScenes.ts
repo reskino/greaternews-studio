@@ -30,7 +30,8 @@ export type Rect = { x: number; y: number; w: number; h: number };
 /** A region of a scene's text layer that animates in on its own (staggered entrance). */
 export type ScenePiece = Rect & { delayMs: number };
 /** The beat's photo / clip window: drawn every frame with a slow push-in. */
-export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null };
+// fade: the 'full' layout's edge-to-edge media, whose lower part melts into the dark slide.
+export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean };
 
 /**
  * hero / cta: `bitmap` is the whole slide (zoomed as one).
@@ -322,11 +323,26 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
   const gapRow = Math.round(tall ? height * 0.018 : width * 0.03);
   const gapFrame = Math.round(tall ? height * 0.026 : width * 0.04);
   const minFrameH = source ? Math.round(innerW * 0.5) : 0;
+  // A slide with no photo / footage is a text slide whatever the video's layout.
+  const layout = source ? options.beatLayout ?? 'framed' : 'framed';
+  const mediaAspect = (() => {
+    if (!source) return 0.5625;
+    const size = mediaSize(source);
+    return size.w > 0 && size.h > 0 ? size.h / size.w : 0.5625;
+  })();
+  // 'full': the media covers the top of the slide edge to edge (at most 5:4 tall, so a landscape
+  // photo keeps most of its width); the text sits over its faded lower part, above the subtitles.
+  const fullH = layout === 'full'
+    ? Math.round(Math.min(height * (tall ? 0.56 : 0.62), Math.max(width * 0.8, width * Math.min(1.25, mediaAspect))))
+    : 0;
+  const fullTextTop = Math.max(zone.top, Math.round(fullH * 0.78));
 
   const fit = fitCaption(octx, beat.text, {
     maxWidth: innerW,
-    maxHeight: (source ? zoneH - minFrameH - gapFrame : zoneH) - rowH - gapRow,
-    baseFont: Math.round(width * (source ? 0.074 : 0.092)),
+    maxHeight: layout === 'full'
+      ? zone.bottom - fullTextTop - rowH - gapRow
+      : (source ? zoneH - minFrameH - gapFrame : zoneH) - rowH - gapRow,
+    baseFont: Math.round(width * (layout === 'full' ? 0.08 : source ? 0.074 : 0.092)),
     minFont: Math.round(width * 0.046),
     maxLines: source ? 4 : 5,
   });
@@ -334,15 +350,22 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
 
   let frame: MediaFrame | undefined;
   let rowY: number;
-  if (source) {
-    const size = mediaSize(source);
-    const aspect = size.w > 0 && size.h > 0 ? size.h / size.w : 0.5625;
-    const want = innerW * Math.max(0.5625, Math.min(1, aspect)); // 16:9 … 1:1, never a tall sliver
+  if (source && layout === 'full') {
+    frame = { x: 0, y: 0, w: width, h: fullH, r: 0, photo, clip, fade: true };
+    rowY = Math.max(fullTextTop, zone.bottom - textBlock);
+  } else if (source) {
+    const want = innerW * Math.max(0.5625, Math.min(1, mediaAspect)); // 16:9 … 1:1, never a tall sliver
     const frameH = Math.round(Math.max(minFrameH, Math.min(want, zoneH - gapFrame - textBlock)));
     const group = frameH + gapFrame + textBlock;
     const top = Math.round(zone.top + Math.max(0, zoneH - group) * 0.4);
-    frame = { x: zone.side, y: top, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
-    rowY = top + frameH + gapFrame;
+    if (layout === 'stacked') {
+      // Text first, the framed photo / footage under it.
+      frame = { x: zone.side, y: top + textBlock + gapFrame, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
+      rowY = top;
+    } else {
+      frame = { x: zone.side, y: top, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
+      rowY = top + frameH + gapFrame;
+    }
   } else {
     rowY = Math.round(zone.top + Math.max(0, zoneH - textBlock) * 0.42);
   }
@@ -366,15 +389,22 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
   // frame — so this layer is only the tint), plus a soft shadow under the frame.
   const bitmap = makeCanvas(width, height);
   const bctx = bitmap.getContext('2d') as Ctx;
-  if (!clip) {
+  if (frame?.fade) {
+    // Edge-to-edge media fades into a plain dark slide (a blurred copy under it would show a seam).
+    bctx.fillStyle = BG;
+    bctx.fillRect(0, 0, width, height);
+    drawBackdropGlow(bctx, width, height, 0.1);
+  } else if (!clip) {
     bctx.fillStyle = BG;
     bctx.fillRect(0, 0, width, height);
     if (backdrop) drawBlurredCover(bctx, backdrop, width, height);
   }
-  bctx.fillStyle = source || backdrop ? 'rgba(6, 6, 6, 0.72)' : 'rgba(6, 6, 6, 0)';
-  bctx.fillRect(0, 0, width, height);
-  drawBackdropGlow(bctx, width, height, source ? 0.08 : 0.12);
-  if (frame) {
+  if (!frame?.fade) {
+    bctx.fillStyle = source || backdrop ? 'rgba(6, 6, 6, 0.72)' : 'rgba(6, 6, 6, 0)';
+    bctx.fillRect(0, 0, width, height);
+    drawBackdropGlow(bctx, width, height, source ? 0.08 : 0.12);
+  }
+  if (frame && !frame.fade) {
     bctx.save();
     bctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
     bctx.shadowBlur = Math.round(width * 0.05);
@@ -495,7 +525,15 @@ export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame,
   ctx.clip();
   // Photos anchor toward the top (faces); footage stays centred.
   ctx.drawImage(source, x + (frame.w - dw) / 2, frame.y + (frame.h - dh) * (frame.clip ? 0.5 : 0.3), dw, dh);
+  if (frame.fade) {
+    const fade = ctx.createLinearGradient(0, frame.y + frame.h * 0.5, 0, frame.y + frame.h);
+    fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
+    fade.addColorStop(1, 'rgba(6, 6, 6, 1)');
+    ctx.fillStyle = fade;
+    ctx.fillRect(x, frame.y + frame.h * 0.5, frame.w, frame.h * 0.5 + 1);
+  }
   ctx.restore();
+  if (frame.r === 0) return; // edge to edge: no outline
   roundRect(ctx as Ctx, x, frame.y, frame.w, frame.h, frame.r);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
   ctx.lineWidth = 2;

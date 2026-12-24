@@ -1,6 +1,15 @@
 export type CardFormat = 'portrait' | 'square' | 'story';
 export type CardTemplate = 'headline' | 'quote' | 'update' | 'stat' | 'recap' | 'post';
 export type ChipLabel = 'UPDATE' | 'DEVELOPING' | 'BREAKING';
+// Owner, Dec 24: "different types of cards so we don't look one way, same as the video styling".
+// classic = photo over a dark panel; immersive = the photo runs on, blurred, behind the text;
+// band = a solid accent band under the photo carries the wordmark. Same text layout in all three.
+export type CardStyle = 'classic' | 'immersive' | 'band';
+// Video story slides: framed = photo in a rounded frame above the text; full = the photo / footage
+// runs edge to edge across the top and fades into the text; stacked = text first, framed photo below.
+export type BeatLayout = 'framed' | 'full' | 'stacked';
+export const CARD_STYLES: CardStyle[] = ['classic', 'immersive', 'band'];
+export const BEAT_LAYOUTS: BeatLayout[] = ['framed', 'full', 'stacked'];
 
 export type CardOptions = {
   template: CardTemplate;
@@ -29,7 +38,31 @@ export type CardOptions = {
   // Key points: 2-3 short captions ("[THE FUND] Paid into the Ghana Sports Fund", label optional)
   // shown under the text only where the lower part of the card would otherwise be empty.
   points?: string[];
+  // Look of the card (see CardStyle). Missing = classic.
+  style?: CardStyle;
+  // Videos only: how the story slides place their photo / footage (videoScenes.ts). Missing = framed.
+  beatLayout?: BeatLayout;
 };
+
+/**
+ * The automatic runs rotate the looks so posts next to each other in the feed differ: position in
+ * the run plus a number from the run label (a date like 2026-12-24-pm, or any other label).
+ * The card style and the slide layout step at different rates, so the combinations vary too.
+ */
+export function rotationFor(label: string, index: number): { style: CardStyle; beatLayout: BeatLayout } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(-pm)?/.exec(label);
+  let base: number;
+  if (m) {
+    base = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86_400_000) * 2 + (m[4] ? 1 : 0);
+  } else {
+    base = [...label].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) % 9973, 0);
+  }
+  const n = CARD_STYLES.length;
+  return {
+    style: CARD_STYLES[(base + index) % n],
+    beatLayout: BEAT_LAYOUTS[(base + 2 * index + 1) % n],
+  };
+}
 
 // How much of the card height the manual nudge can add to / remove from the photo zone.
 const HEADLINE_SHIFT_RANGE = 0.14;
@@ -401,24 +434,78 @@ function drawPlaceholder(ctx: CanvasRenderingContext2D, width: number, height: n
   ctx.fillRect(0, 0, width, height);
 }
 
+// The card photo, blurred and darkened across the whole card (the immersive style's backdrop).
+// Drawn small then scaled up, which blurs cheaply and the same way in every browser.
+function drawSoftBackdrop(ctx: CanvasCtx, photo: HTMLImageElement, width: number, height: number) {
+  const small = document.createElement('canvas');
+  small.width = Math.max(8, Math.round(width / 14));
+  small.height = Math.max(8, Math.round(height / 14));
+  const sctx = small.getContext('2d');
+  if (!sctx) return;
+  if ('filter' in sctx) sctx.filter = 'blur(2px)';
+  drawPhotoCover(sctx, photo, small.width, small.height);
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(small, -width * 0.04, -height * 0.04, width * 1.08, height * 1.08);
+  ctx.restore();
+  ctx.fillStyle = 'rgba(6, 6, 6, 0.48)';
+  ctx.fillRect(0, 0, width, height);
+  // Darker toward the bottom, where the text sits.
+  const shade = ctx.createLinearGradient(0, height * 0.45, 0, height);
+  shade.addColorStop(0, 'rgba(6, 6, 6, 0)');
+  shade.addColorStop(1, 'rgba(6, 6, 6, 0.5)');
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, height * 0.45, width, height * 0.55);
+}
+
 function drawBase(ctx: CanvasCtx, width: number, height: number, photoHeight: number, options: CardOptions) {
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
+  const style = options.style ?? 'classic';
+  const immersive = style === 'immersive' && options.photo !== null;
+  if (immersive && options.photo) {
+    drawSoftBackdrop(ctx, options.photo, width, height);
+  }
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, 0, width, photoHeight);
-  ctx.clip();
+  // The sharp photo. Immersive: drawn on its own layer whose lower part fades out, so the photo
+  // melts into its blurred copy instead of into black.
+  const layer = immersive ? document.createElement('canvas') : null;
+  if (layer) {
+    layer.width = width;
+    layer.height = photoHeight;
+  }
+  const pctx = (layer ? layer.getContext('2d') : ctx) as CanvasCtx | null;
+  if (!pctx) return;
+  pctx.save();
+  pctx.beginPath();
+  pctx.rect(0, 0, width, photoHeight);
+  pctx.clip();
   if (options.photo) {
-    drawPhotoCover(ctx, options.photo, width, photoHeight);
+    drawPhotoCover(pctx, options.photo, width, photoHeight);
   } else {
-    drawPlaceholder(ctx, width, photoHeight);
+    drawPlaceholder(pctx, width, photoHeight);
   }
   if (options.dim > 0) {
-    ctx.fillStyle = `rgba(0, 0, 0, ${options.dim})`;
-    ctx.fillRect(0, 0, width, photoHeight);
+    pctx.fillStyle = `rgba(0, 0, 0, ${options.dim})`;
+    pctx.fillRect(0, 0, width, photoHeight);
   }
-  ctx.restore();
+  pctx.restore();
+
+  if (layer) {
+    pctx.globalCompositeOperation = 'destination-in';
+    const mask = pctx.createLinearGradient(0, photoHeight * 0.55, 0, photoHeight);
+    mask.addColorStop(0, 'rgba(0, 0, 0, 1)');
+    mask.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    pctx.fillStyle = mask;
+    pctx.fillRect(0, 0, width, photoHeight);
+    pctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(layer, 0, 0);
+    return;
+  }
+  if (style === 'band') {
+    return; // a hard edge: the accent band (drawBrandStrip) sits right on the photo
+  }
 
   const fade = ctx.createLinearGradient(0, photoHeight * 0.5, 0, photoHeight);
   fade.addColorStop(0, 'rgba(6, 6, 6, 0)');
@@ -468,6 +555,24 @@ function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
 
 function drawBrandStrip(ctx: CanvasCtx, width: number, y: number, options: CardOptions) {
   const brandFontSize = Math.round(width * 0.028);
+  if (options.style === 'band') {
+    // A solid accent band across the card, starting right at the photo's edge. Cards carry the
+    // wordmark in it; in a video (one logo of its own) it is a thinner plain bar.
+    const bandTop = y - Math.round(width * 0.012);
+    const bandH = options.brandMarks === false ? Math.round(brandFontSize * 0.55) : Math.round(brandFontSize * 2.3);
+    ctx.fillStyle = options.accent;
+    ctx.fillRect(0, bandTop, width, bandH);
+    if (options.brandMarks !== false) {
+      ctx.font = `800 ${brandFontSize}px ${FONT_STACK}`;
+      ctx.letterSpacing = `${Math.round(brandFontSize * 0.28)}px`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = BG;
+      ctx.fillText('GREATERNEWS', width / 2, bandTop + bandH / 2 + brandFontSize * 0.05);
+      ctx.letterSpacing = '0px';
+    }
+    return bandTop + bandH;
+  }
   if (options.brandMarks === false) {
     // Same spacing, no wordmark: a short accent rule keeps the photo / headline seam.
     ctx.strokeStyle = options.accent;

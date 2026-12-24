@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { CardFormat, CardTemplate, ChipLabel } from './cardEngine';
+import type { BeatLayout, CardFormat, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
 import { drawCard, formatSizes, pointsFromScenes, templateMeta } from './cardEngine';
 import type { ImageResult, SearchPlan } from './imageSearch';
 import { buildHeuristicPlan, dedupeResults, filterByExcludeTerms, findBestPhoto, findStoryImages, loadImage, loadImageWithProxyFallback, searchCommons, searchGoogleImages, searchOpenverse, searchSerperImages, searchWikipediaImages } from './imageSearch';
@@ -155,6 +155,9 @@ export default function CardDesigner({
   const [previewingSound, setPreviewingSound] = useState(false);
   const previewCtxRef = useRef<AudioContext | null>(null);
   const [format, setFormat] = useState<CardFormat>('portrait');
+  // Card look and video slide layout (owner, Dec 24: variety, so posts don't all look the same).
+  const [cardStyle, setCardStyle] = useState<CardStyle>('classic');
+  const [videoLayout, setVideoLayout] = useState<BeatLayout>('framed');
   const [photo, setPhoto] = useState<HTMLImageElement | null>(null);
   const [photoName, setPhotoName] = useState('');
   const [photoSourcePage, setPhotoSourcePage] = useState('');
@@ -262,9 +265,10 @@ export default function CardDesigner({
         dim,
         headlineShift: textShift,
         points: cardPoints(),
+        style: cardStyle,
       });
     }
-  }, [accent, attribution, chip, dim, fontsReady, footer, format, handle, headline, highlight, keyPoints, logo, photo, postHandle, postMeta, statValue, subline, template, textShift, videoBeats]);
+  }, [accent, attribution, cardStyle, chip, dim, fontsReady, footer, format, handle, headline, highlight, keyPoints, logo, photo, postHandle, postMeta, statValue, subline, template, textShift, videoBeats]);
 
   function handlePhotoUpload(files: FileList | null) {
     const file = files?.[0];
@@ -443,6 +447,7 @@ export default function CardDesigner({
         dim,
         headlineShift: textShift,
         points: cardPoints(),
+        style: cardStyle,
       });
       scratch.toBlob((blob) => resolve(blob), 'image/png');
     });
@@ -738,7 +743,7 @@ export default function CardDesigner({
     setVideoProgress(0);
     try {
       const { blob, extension } = await exportCardVideo(
-        { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift, points: cardPoints() },
+        { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift, points: cardPoints(), style: cardStyle, beatLayout: videoLayout },
         { scenes: videoBeats.split('\n').map((beat) => beat.trim()).filter(Boolean), narration: videoNarration.split('\n').map((line) => line.trim()).filter(Boolean), beatPhotos: beatImages, motion: videoMotion, sound: (isTrackId(videoSound) ? 'none' : (videoSound as VideoSound)), musicUrl: isTrackId(videoSound) ? (musicUrlFor(videoSound, musicTracks) ?? undefined) : undefined, voice: videoVoice, voiceName: videoVoice === 'groq' ? groqVoiceName : undefined, hook: videoHook.trim() || undefined, question: videoQuestion.trim() || undefined },
         (progress) => setVideoProgress(progress),
       );
@@ -1303,6 +1308,14 @@ export default function CardDesigner({
                   ))}
                 </select>
               </label>
+              <label className="gn-field">
+                <span className="gn-label">Card style</span>
+                <select className="gn-select" value={cardStyle} onChange={(event) => setCardStyle(event.target.value as CardStyle)}>
+                  <option value="classic">Classic — photo over a dark panel</option>
+                  <option value="immersive">Immersive — photo runs on, blurred, behind the text</option>
+                  <option value="band">Colour band — accent band under the photo</option>
+                </select>
+              </label>
             </div>
             <div className="look-grid">
               <label className="gn-field">
@@ -1539,6 +1552,14 @@ export default function CardDesigner({
                   <option value="subtle">Subtle — gentle zoom + crossfades</option>
                   <option value="dynamic">Dynamic — bigger zoom + slide transitions</option>
                   <option value="minimal">Minimal — no zoom, hard cuts</option>
+                </select>
+              </label>
+              <label className="gn-field">
+                <span className="gn-label">Video slide layout</span>
+                <select className="gn-select" value={videoLayout} onChange={(event) => setVideoLayout(event.target.value as BeatLayout)}>
+                  <option value="framed">Framed — photo in a frame, text below</option>
+                  <option value="full">Full — photo or footage edge to edge, text over it</option>
+                  <option value="stacked">Text first — text on top, framed photo below</option>
                 </select>
               </label>
               <div className="gn-field">

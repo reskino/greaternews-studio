@@ -306,6 +306,18 @@ export function titleMatchesQuery(title: string, query: string): boolean {
   return needles.length > 0 && needles.every((word) => haystack.includes(word));
 }
 
+// The top Wikipedia article only counts when it is ABOUT something the query names: every word of its
+// title (without a "(disambiguation)" part) is in the query. "Kyiv" for "Kyiv skyline, Ukraine" and
+// "Bank of Ghana" for "Bank of Ghana headquarters, Accra" pass; "Nairobi National Park" for "Nairobi
+// skyline, Kenya" does not (its lead photo is lions, which reached a Dec 24 Ebola video).
+export function articleNamedByQuery(articleTitle: string, query: string): boolean {
+  const haystack = ` ${normalizeForMatch(query)} `;
+  const words = normalizeForMatch(articleTitle.replace(/\([^)]*\)/g, ' '))
+    .split(' ')
+    .filter((word) => word.length > 1 && !STOPWORDS.has(word));
+  return words.length > 0 && words.every((word) => haystack.includes(` ${word}`));
+}
+
 type CommonsFilePage = {
   title?: string;
   missing?: string;
@@ -344,7 +356,8 @@ export async function searchWikipediaImages(query: string, opts: { topOnly?: boo
 
   const searchData = (await searchResponse.json()) as { query?: { pages?: Record<string, WikiSearchPage> } };
   const ranked = byRank(Object.values(searchData.query?.pages ?? {}));
-  const pages = (opts.topOnly ? ranked.slice(0, 1) : ranked).filter((page) => page.pageimage && page.title);
+  const pages = (opts.topOnly ? ranked.slice(0, 1).filter((page) => articleNamedByQuery(page.title ?? '', query)) : ranked)
+    .filter((page) => page.pageimage && page.title);
   if (pages.length === 0) {
     return [];
   }

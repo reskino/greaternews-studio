@@ -1,8 +1,8 @@
 // Headless batch renderer: fetches a card spec from the local render server,
 // draws every card in every requested size, records the videos, and POSTs the
 // files back to the server. Driven by scripts/render_assets.py.
-import type { CardFormat, CardOptions, CardTemplate, ChipLabel } from './cardEngine';
-import { drawCard, formatSizes, pointsFromScenes } from './cardEngine';
+import type { BeatLayout, CardFormat, CardOptions, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
+import { drawCard, formatSizes, pointsFromScenes, rotationFor } from './cardEngine';
 import { fetchArticleImage } from './article';
 import { extractEntities, findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey } from './imageSearch';
 import { exportCardVideo, videoExportSupported } from './videoExport';
@@ -30,6 +30,21 @@ async function stockClip(query: string, line: string, used: Set<string>): Promis
   if (!video) return null;
   if (id) used.add(String(id));
   return { video, label: label || 'Pexels stock', start: 0 };
+}
+
+// The owner's own footage (footage/ on the PC, named for what it shows): real video of the story,
+// used ahead of every other picture when its name matches the slide. Same helper, same clip format.
+async function ownClip(query: string, line: string, used: Set<string>): Promise<BeatClip | null> {
+  const request = `${HELPER}/ownclip?q=${encodeURIComponent(query)}&line=${encodeURIComponent(line.slice(0, 400))}` +
+    `&exclude=${encodeURIComponent([...used].join(','))}`;
+  const response = await fetch(request, { signal: AbortSignal.timeout(150_000) }).catch(() => null);
+  if (!response?.ok) return null;
+  const { url, label, id } = (await response.json()) as { url?: string; label?: string; id?: string };
+  if (!url) return null;
+  const video = await loadClipVideo(url).catch(() => null);
+  if (!video) return null;
+  if (id) used.add(String(id));
+  return { video, label: label || 'GreaterNews footage', start: 0, credit: label || 'GreaterNews footage' };
 }
 
 // The real music tracks in public/music/ (tracks.json with a "mood" per track), read once per render.
@@ -60,6 +75,9 @@ type CardSpec = {
   handle?: string;
   accent?: string;
   dim?: number;
+  // Missing = the run's rotation (rotationFor): neighbouring posts get different looks.
+  cardStyle?: CardStyle;
+  videoLayout?: BeatLayout;
   headlineShift?: number;
   photoUrl?: string | null;
   articleUrl?: string | null;
@@ -154,6 +172,7 @@ type RenderReport = {
   beats: Array<{ query: string; kind: 'clip' | 'photo' | 'broll' | 'none'; credit?: string; url?: string; repeat?: boolean }>;
   files: string[];
   errors: string[];
+  look?: string; // the card style and slide layout this card was drawn with
 };
 
 // One stuck video (headless MediaRecorder can wedge) must never block the rest of the batch.
@@ -190,7 +209,7 @@ async function run() {
       log('Logo not found — using monogram fallback');
     }
 
-    for (const card of spec.cards) {
+    for (const [cardIndex, card] of spec.cards.entries()) {
       let photo: HTMLImageElement | null = null;
       let photoCredit = '';
       const report: RenderReport = { slug: card.slug, photo: { source: 'none', credit: '' }, beats: [], files: [], errors: [] };
@@ -293,9 +312,14 @@ async function run() {
         accent: card.accent ?? '#f3c457',
         dim: card.dim ?? 0.2,
         headlineShift: card.headlineShift ?? 0,
+        style: card.cardStyle ?? rotationFor(spec.date, cardIndex).style,
+        beatLayout: card.videoLayout ?? rotationFor(spec.date, cardIndex).beatLayout,
         // Key points fill the lower card: the card's own, else its video captions.
         points: card.points?.length ? card.points : pointsFromScenes(card.scenes, card.headline ?? '', card.statValue ?? ''),
       };
+
+      report.look = `card ${options.style}, slides ${options.beatLayout}`;
+      log(`${card.slug}: look: ${report.look}`);
 
       // Always a 9:16 card too: the Stories job (scripts/publish_stories.py) posts it full-screen.
       const formats = Array.from(new Set<CardFormat>([...(card.formats ?? ['portrait']), 'story']));
@@ -325,9 +349,20 @@ async function run() {
         let beatPhotos: BeatMedia[] = [];
         const usedClips = new Set<string>();
         log(`${card.slug}: picking beat media for ${card.photoQueries?.length ?? 0} beat(s)…`);
-        if (card.photoQueries?.length) {
+        // Real footage first: the owner's own clips (one at a time, so two slides never get the same one).
+        const ownMedia: (BeatClip | null)[] = [];
+        const usedOwn = new Set<string>();
+        const slideCount = Math.min(6, Math.max(card.photoQueries?.length ?? 0, (card.scenes ?? []).filter((scene) => scene.trim()).length));
+        for (let index = 0; index < slideCount; index += 1) {
+          const line = [card.scenes?.[index], card.narration?.[index]].filter(Boolean).join(' — ');
+          const own = await withTimeout(ownClip(card.photoQueries?.[index] ?? '', line, usedOwn), 160_000).catch(() => null);
+          ownMedia[index] = own;
+          if (own) log(`${card.slug}: beat ${index + 1} uses your own footage (${own.label})`, 'ok');
+        }
+        if (card.photoQueries?.length || ownMedia.some(Boolean)) {
           beatPhotos = await Promise.all(
-            card.photoQueries.map(async (query): Promise<BeatMedia> => {
+            Array.from({ length: Math.max(card.photoQueries?.length ?? 0, ownMedia.length) }, (_, index) => card.photoQueries?.[index] ?? null).map(async (query, index): Promise<BeatMedia> => {
+              if (ownMedia[index]) return ownMedia[index];
               if (!query) return null;
               if (card.clips !== false) {
                 // Bounded: a stuck lookup falls back to a photo instead of freezing every card after it.
@@ -348,7 +383,7 @@ async function run() {
           const seen = new Set<string>(photo ? [photoKey(photo.src)] : []);
           for (let index = 0; index < beatPhotos.length; index += 1) {
             const media = beatPhotos[index];
-            const query = card.photoQueries[index] ?? '';
+            const query = card.photoQueries?.[index] ?? '';
             if (isBeatClip(media)) {
               report.beats.push({ query, kind: 'clip', credit: media.credit ?? media.label }); // "by · licence · page": credited in the post text when the licence asks
               continue;

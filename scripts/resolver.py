@@ -362,7 +362,9 @@ talking about (e.g. for a mall fire: a building on fire, a fire truck, firefight
 Refuse (pick -1) when every clip is only loosely related: incense smoke or a campfire for a burning
 building, a festival bonfire, a car wash for a fire hose, a person posing, anything recognisably
 foreign (a US/European police car, an American flag, snow) for an African story, anything happy or
-playful for a tragedy. -1 is always better than a misleading clip. Reply as JSON."""
+playful for a tragedy, and anything that names or shows ANOTHER country than the story's (a Russian or
+US passport, a foreign flag, uniform, police car, banknote or street sign). -1 is always better than a
+misleading clip. Reply as JSON."""
 STOCK_JUDGE_SCHEMA = {"type": "object", "additionalProperties": False,
                       "properties": {"pick": {"type": "integer"}, "why": {"type": "string"}},
                       "required": ["pick", "why"]}
@@ -394,6 +396,79 @@ def _pexels_id(slug):
 def hashlib_name(text):
     import hashlib
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+# Footage the owner filmed or has permission to use (owner, Dec 24: real videos of the news "must
+# have if available"). Drop a clip into footage/ with a name that says what it shows, e.g.
+# korle-bu-hospital-gate.mp4 or accra-floods-kaneshie.mp4; it is used ahead of any photo or stock clip
+# on a slide whose photo subject or line shares two words of that name (one, if the name has one).
+FOOTAGE_DIR = os.path.join(ROOT, "footage")
+OWN_VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp")
+OWN_SKIP_WORDS = {
+    "the", "and", "for", "with", "from", "into", "over", "this", "that", "its", "our", "new", "news",
+    "video", "clip", "footage", "copy", "final", "edit", "img", "vid", "mov", "mp4", "ghana", "ghanaian",
+    "of", "in", "on", "at", "to", "by", "an", "as", "is", "it", "be", "are", "was", "has", "have",
+}
+
+
+def _own_words(text):
+    return {w for w in re.findall(r"[a-z0-9]+", (text or "").lower())
+            if len(w) >= 2 and w not in OWN_SKIP_WORDS and not w.isdigit()}
+
+
+def _seekable_copy(src, dst, seconds=16):
+    """The video exporter seeks a clip 15 times a second, so clips are re-encoded once: silent,
+    900 px wide, 15 fps, every frame a keyframe, at most `seconds` long. True when dst is ready."""
+    import subprocess
+    tmp = dst + ".part.mp4"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-t", str(seconds), "-an",
+                        "-vf", "scale=900:-2,fps=15", "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "24", "-g", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp],
+                       check=True, timeout=240)
+        if os.path.getsize(tmp) < 50_000:
+            return False
+        os.replace(tmp, dst)
+        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"footage copy failed for {os.path.basename(src)}: {e}", file=sys.stderr)
+        return False
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def own_clip(query, line="", exclude=()):
+    """The best-named clip in footage/ for this slide, or None. Returns (served file name, id)."""
+    if not os.path.isdir(FOOTAGE_DIR):
+        return None
+    want = _own_words(query) | _own_words(line)
+    best = None
+    for name in os.listdir(FOOTAGE_DIR):
+        path = os.path.join(FOOTAGE_DIR, name)
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in OWN_VIDEO_EXT or not os.path.isfile(path):
+            continue
+        info = os.stat(path)
+        clip_id = "own-" + hashlib_name(f"{name}|{info.st_size}|{int(info.st_mtime)}")[:12]
+        if clip_id in exclude:
+            continue
+        have = _own_words(stem)
+        score = len(have & want)
+        if not have or score < min(2, len(have)):
+            continue
+        key = (score, info.st_mtime)
+        if best is None or key > best[0]:
+            best = (key, path, clip_id)
+    if not best:
+        return None
+    _, path, clip_id = best
+    os.makedirs(STOCK_DIR, exist_ok=True)
+    served = f"{clip_id}-s15.mp4"
+    out = os.path.join(STOCK_DIR, served)
+    if not (os.path.exists(out) and os.path.getsize(out) > 50_000) and not _seekable_copy(path, out):
+        return None
+    return served, clip_id
 
 
 def stock_clip(query, line="", exclude=()):
@@ -618,6 +693,25 @@ class Handler(BaseHTTPRequestHandler):
             print(f"  stock clip for '{query}': {name}", flush=True)
             self._send(200, {"url": f"http://127.0.0.1:{PORT}/stockfile/{name}", "id": clip_id,
                              "label": "Pexels stock"})   # not shown on the video; Pexels needs no credit
+            return
+
+        if parsed.path == "/ownclip":   # the owner's own footage (footage/), tried before anything else
+            params = urllib.parse.parse_qs(parsed.query)
+            query = (params.get("q", [""])[0]).strip()[:120]
+            line = (params.get("line", [""])[0]).strip()[:400]
+            exclude = {x for x in (params.get("exclude", [""])[0]).split(",") if x}
+            try:
+                found = own_clip(query, line, exclude)
+            except Exception as error:
+                print(f"  own footage lookup failed: {str(error)[:80]}", flush=True)
+                found = None
+            if not found:
+                self._send(404, {"error": "no matching footage"})
+                return
+            name, clip_id = found
+            print(f"  own footage for '{query or line[:40]}': {name}", flush=True)
+            self._send(200, {"url": f"http://127.0.0.1:{PORT}/stockfile/{name}", "id": clip_id,
+                             "label": "GreaterNews footage"})
             return
 
         if parsed.path.startswith("/stockfile/"):   # with byte ranges, so the video element can seek

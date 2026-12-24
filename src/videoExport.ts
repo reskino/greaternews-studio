@@ -247,7 +247,7 @@ function drawClipScene(ctx: CanvasRenderingContext2D, scene: VideoScene, width: 
 // slow push-in, then the text layer sliding in.
 function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number, accent: string) {
   const p = localMs / scene.durationMs;
-  if (scene.clip) {
+  if (scene.clip && !scene.frame?.fade) { // edge-to-edge footage covers its own backdrop
     ctx.save();
     ctx.translate(offsetX, 0);
     drawBlurredCover(ctx, scene.clip.video, width, height);
