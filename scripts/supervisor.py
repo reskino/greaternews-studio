@@ -728,6 +728,26 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
             f, stories = run_checks()
             # Strict: look again, and a video that still shows an unfitting photo is not posted as video.
             again, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in bad if s in stories}), log)
+            # RESCUE: rather than a silent photo post, make the video once more with EVERY slide a text
+            # slide over the story's own (already approved) photo - voiced as before, or the music edition
+            # if the voice is out - and look once more. Only if that still fails does the card image go
+            # out (owner, Dec 24: a story that needs attention should still go out with sound; Dec 22-23
+            # lost three Reels to one unfitting slide each).
+            rescue = [slug for slug, v in again.items() if v.get("bad_slides") and cards.get(slug)]
+            if rescue:
+                for slug in rescue:
+                    n = len(cards[slug].get("scenes") or [])
+                    cards[slug]["photoQueries"] = [""] * n
+                    if cards[slug].get("brollQueries"):
+                        cards[slug]["brollQueries"] = [""] * n
+                    summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: slides re-made as text "
+                                               "slides over the story photo")
+                _save_json(cards_path, spec)
+                log(f"  supervisor: re-making {len(rescue)} video(s) with text slides only: {', '.join(rescue)}")
+                rerender(label, rescue, log)
+                f, stories = run_checks()
+                third, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in rescue if s in stories}), log)
+                again.update({s: v for s, v in third.items() if s in again})
             for slug, v in again.items():
                 verdicts[slug] = v
                 if v.get("bad_slides"):
