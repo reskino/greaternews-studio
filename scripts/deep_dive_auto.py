@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -83,6 +84,15 @@ def run(publish=True, log=print):
         return {"ok": False, "error": f"research failed for '{topic}'", "topic": topic}
     slug = res["slug"]
     log(f"deep dive: researched ({res.get('engine')}) -> {slug}")
+    try:   # male and female anchors take turns by date (news_run.ANCHORS); a spec's own voice wins
+        import news_run
+        s = json.load(open(SPEC, encoding="utf-8"))
+        if not s.get("groq_voice"):
+            s["groq_voice"] = news_run.anchor_voices()[date.today().toordinal() % 2]
+            json.dump(s, open(SPEC, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+        log(f"deep dive: voice {s['groq_voice']}")
+    except (OSError, ValueError, ImportError) as e:
+        log(f"deep dive: voice left as is ({e})")
 
     code, out = _run([PY, os.path.join(ROOT, "scripts", "deep_dive_build.py"), SPEC], timeout=2400)
     m = re.search(r"Done: .*\((\d+(?:\.\d+)?)s\)", out)

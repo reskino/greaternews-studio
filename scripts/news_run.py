@@ -298,6 +298,85 @@ def add_footage_credits(label, notes):
             json.dump(queue, h, indent=2, ensure_ascii=False)
 
 
+# Two anchors, like a TV newsroom: a male and a female Groq (Orpheus) voice take turns. secrets.json
+# groq.anchor_voices can change the pair. Morning runs open with the first, evening runs with the second,
+# so each voice reads three videos a day and their views can be compared (voice_stats).
+ANCHORS = ("austin", "hannah")
+PUBLIC_SINCE = "2026-12-24"   # the publishing app went Live: older posts were invisible, so don't count them
+
+
+def anchor_voices():
+    try:
+        pair = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8")).get("groq", {}).get("anchor_voices")
+    except (OSError, ValueError):
+        pair = None
+    return list(pair)[:2] if pair and len(pair) >= 2 else list(ANCHORS)
+
+
+def assign_voices(label, slot, notes):
+    """Give each narrated video an anchor before rendering, alternating within the run. A card that
+    already names a voice keeps it (and still counts in the alternation)."""
+    p = os.path.join(CONTENT, f"cards_{label}.json")
+    try:
+        spec = json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    voices, turn, picks, changed = anchor_voices(), (0 if slot == "morning" else 1), [], False
+    for c in spec.get("cards", []):
+        if c.get("voice") != "groq" or not c.get("narration"):
+            continue
+        if not c.get("voiceName"):
+            c["voiceName"] = voices[turn % 2]
+            changed = True
+        picks.append(c["voiceName"])
+        turn += 1
+    if changed:
+        with open(p, "w", encoding="utf-8", newline="\n") as h:
+            json.dump(spec, h, indent=2, ensure_ascii=False)
+    if picks:
+        notes.append("Voices: " + ", ".join(picks))
+
+
+def voice_stats(notes, days=7):
+    """Average views per voice for the last week's public videos, so the better voice shows itself."""
+    try:
+        secrets = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))
+        tok = secrets["facebook"]["page_token"]
+    except (OSError, ValueError, KeyError):
+        return
+    views = {}
+    for back in range(0, days + 1):
+        day = (date.today() - timedelta(days=back)).isoformat()
+        if day < PUBLIC_SINCE:
+            break
+        for label in (day, f"{day}-pm"):
+            try:
+                cards = json.load(open(os.path.join(CONTENT, f"cards_{label}.json"), encoding="utf-8")).get("cards", [])
+            except (OSError, ValueError):
+                continue
+            # Only videos that record their voice (assign_voices, from Dec 24 evening): older cards used
+            # whatever the default was then, so guessing would credit the wrong voice.
+            voice_of = {c.get("slug"): c["voiceName"] for c in cards if c.get("voiceName")}
+            for it in queue_items(label):
+                if it.get("platform") != "facebook" or not it.get("video") or not it.get("postId") \
+                        or it.get("status") not in ("scheduled", "posted"):
+                    continue
+                when = it.get("scheduledFor") or it.get("postedAt") or ""
+                if when and when[:16] > datetime.now(timezone.utc).isoformat()[:16]:
+                    continue   # not live yet
+                slug = os.path.basename(it["video"]).rsplit("_9x16", 1)[0]
+                try:
+                    n = requests.get(f"https://graph.facebook.com/v21.0/{it['postId']}", timeout=30,
+                                     params={"access_token": tok, "fields": "views"}).json().get("views")
+                except requests.RequestException:
+                    n = None
+                if isinstance(n, int) and slug in voice_of:
+                    views.setdefault(voice_of[slug], []).append(n)
+    if views:
+        notes.append(f"Voices, last {days} days (views per video): " + " · ".join(
+            f"{v} {sum(ns) / len(ns):.0f} avg over {len(ns)}" for v, ns in sorted(views.items())))
+
+
 PUBLIC_CONTROL_REEL = "1605362597907956"   # posted by hand in July 2026 and known to be public
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
@@ -520,6 +599,7 @@ def main():
         if cards and media_ready(label):
             notes.append("Cards/videos were already rendered.")
         elif cards:
+            assign_voices(label, a.slot, notes)   # male and female anchors take turns
             code, out = render(label)
             saved = len(re.findall(r"  saved \S+\.(?:png|mp4|webm) ", out))
             notes.append(f"Rendered {saved} file(s)")
@@ -569,6 +649,8 @@ def main():
     # The slot counts as done once its stories exist and posting was attempted — a later retry or
     # catch-up then won't research or post again. A failed research leaves it open for a retry.
     public_check(problems, notes)
+    if a.slot == "morning":
+        voice_stats(notes)
     return finish(a, label, items, problems, notes, dd, mark_done=ok, sup=sup)
 
 
