@@ -420,7 +420,7 @@ def rerender(label, slugs, log):
     try:
         p = subprocess.run([PY, os.path.join(ROOT, "scripts", "render_assets.py"), label, "--only", ",".join(slugs)],
                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=1800, creationflags=NO_WINDOW)
+                           timeout=2700, creationflags=NO_WINDOW)
         for line in (p.stdout or "").splitlines():
             if "photo via" in line or "NO PHOTO" in line or "✗" in line:
                 log(f"  {line.strip()[:160]}")
@@ -442,7 +442,7 @@ Check each post:
 2. CARD TEXT: readable, not cut off or overlapping, spelled right, consistent with the caption (names, numbers, scores, dates).
 3. CAPTION: complete, no leftover placeholders or instructions to the editor, no contradictions with the card, a source is credited.
 4. VIDEO FRAMES (when given): text readable, no blank or broken frames. The small gold chip above each caption (THE STORY, THE REASON, WHAT'S NEXT...) is a section label by design, not placeholder text.
-5. VIDEO SLIDE PHOTOS (when frames are given): each slide's framed photo must show that slide's subject, or a fair illustration of it. Put in bad_slides the caption text (as you read it on the frame) of every slide whose photo is unrelated or misleading: random people or a stock photo that doesn't fit, the wrong person, a different country's scene, another outlet's logo or watermark, an infographic or screenshot from another outlet. Slides with no photo (text over a blurred background) are fine. Generic stock footage (no label) is fine when it literally shows what that slide's line describes (a fire, a laboratory, fuel pumps, a stadium crowd); flag it when it shows something else, the wrong country, or random people who would be taken for the people in the story.
+5. VIDEO SLIDE PHOTOS (when frames are given): each slide's framed photo must show that slide's subject, or a fair illustration of it. Put in bad_slides the caption text (as you read it on the frame) of every slide whose picture is unrelated or misleading, and in slide_reasons, in the same order, a few words on what that picture shows instead (e.g. 'US dollars, not cedis'): random people or a stock photo that doesn't fit, the wrong person, a different country's scene, another outlet's logo or watermark, an infographic or screenshot from another outlet. Slides with no picture (text over a blurred background) are not wrong pictures: never list them. Generic stock footage (no label) is fine when it literally shows what that slide's line describes (a fire, a laboratory, fuel pumps, a stadium crowd); flag it when it shows something else, the wrong country, or random people who would be taken for the people in the story. Licensed news footage (listed in the post details as real footage from a named newsroom, e.g. 3News, Creative Commons) is real footage of the story: that newsroom's small logo is allowed. Flag it only when it shows something other than the slide's subject, or dead or injured people.
 
 Verdicts: "ok" = publish. "warn" = publish, but tell the editor about a small issue. "hold" = do NOT publish. Use hold only for problems that would embarrass the page or mislead readers: no photo; a wrong-subject or unsafe photo; text cut off or unreadable; card and caption about different stories or contradicting each other; placeholder or instruction text.
 If the photo is missing or wrong, set photo_wrong true and give 2-4 better photo subjects that a Wikipedia/Commons or news image search would find (most specific first). Keep each problem to one short sentence."""
@@ -456,7 +456,8 @@ REVIEW_SCHEMA = {
         "photo_wrong": {"type": "boolean"},
         "photo_subjects": {"type": "array", "items": {"type": "string"}},
         "bad_slides": {"type": "array", "items": {"type": "string"}},
-    }, "required": ["id", "verdict", "problems", "photo_wrong", "photo_subjects", "bad_slides"]}}},
+        "slide_reasons": {"type": "array", "items": {"type": "string"}},
+    }, "required": ["id", "verdict", "problems", "photo_wrong", "photo_subjects", "bad_slides", "slide_reasons"]}}},
     "required": ["posts"],
 }
 
@@ -468,6 +469,21 @@ def _jpeg(img, width):
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=82)
     return buf.getvalue()
+
+
+def licensed_footage_line(report):
+    """'Real footage on slides 1, 3: 3News (YouTube, Creative Commons)' for the editor, or ''."""
+    slides, who = [], []
+    for i, b in enumerate((report or {}).get("beats") or []):
+        if b.get("kind") == "news":
+            slides.append(str(i + 1))
+            name = str(b.get("credit") or "").split(" · ")[0]
+            if name and name not in who:
+                who.append(name)
+    if not slides:
+        return ""
+    return (f"Licensed news footage on slide(s) {', '.join(slides)}: real footage of this story from "
+            f"{', '.join(who) or 'a newsroom'} (YouTube, Creative Commons, credited in the caption).")
 
 
 def build_review_packet(label, stories):
@@ -486,6 +502,7 @@ def build_review_packet(label, stories):
                  f"Photo came from: {photo.get('source', 'unknown')}"
                  + (f" (search \"{photo.get('query')}\")" if photo.get("query") else "")
                  + (f", {photo.get('credit')}" if photo.get("credit") else ""),
+                 licensed_footage_line(report),
                  "Facebook caption:", (fb.get("text") or "").strip() if fb else "(none)"]
         if xi:
             lines += ["X post:", (xi.get("text") or "").strip()]
@@ -544,7 +561,7 @@ def ai_review(label, packet, log):
             posts.append(f"Image ({caption}): {path.replace(chr(92), '/')}")
         posts.append("")
     shape = ('{"posts":[{"id":"<post id>","verdict":"ok|warn|hold","problems":["..."],'
-             '"photo_wrong":false,"photo_subjects":[],"bad_slides":[]}]}')
+             '"photo_wrong":false,"photo_subjects":[],"bad_slides":[],"slide_reasons":[]}]}')
     prompt = (REVIEW_SYSTEM + "\n\nUse the Read tool to look at EVERY image file listed below. Then use the Write tool "
               f"to write ONLY your verdict JSON to {out_path} in exactly this shape: {shape}\n\n" + "\n".join(posts))
 
@@ -599,6 +616,142 @@ def groq_review(packet, log):
 
 
 # ---- the run ------------------------------------------------------------------------------------
+
+def beat_entries(label, slug):
+    """Each video slide's entry in the render report: kind ('clip', 'news', 'photo', 'broll', 'none'),
+    query, url, credit and key (the picture's id, which rejectedPictures takes)."""
+    try:
+        return list(json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"),
+                                   encoding="utf-8")).get("beats", []))
+    except (OSError, ValueError):
+        return []
+
+
+def beat_kinds(label, slug):
+    """What each video slide showed, from the render report: 'clip', 'news', 'photo', 'broll' or 'none'."""
+    return [b.get("kind") for b in beat_entries(label, slug)]
+
+
+def picture_slides(label, slug):
+    """Slides that show a picture or clip. A flag on a text slide (or on the opening/closing card, which
+    no slide repair can change) clears nothing."""
+    return {i for i, k in enumerate(beat_kinds(label, slug)) if k in ("clip", "news", "photo", "broll")}
+
+
+def _photo_key(url):
+    """The renderer's photoKey(): the photo's own address (proxies unwrapped), no scheme, lower case."""
+    import urllib.parse
+    try:
+        inner = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("url", [""])[0]
+    except ValueError:
+        inner = ""
+    return re.sub(r"^https?://", "", inner or url or "").lower()
+
+
+def _alternatives(q):
+    return [x.strip() for x in str(q or "").split("|") if x.strip()]
+
+
+def replace_slides(label, card, idx, reasons, log):
+    """Give these video slides a NEW picture (owner, Dec 24: "every card should at least have a good
+    corresponding image or footage"): what each showed is never used again (rejectedPictures), a rejected
+    newsroom clip is dropped, and each slide gets fresh subjects from a model told what was wrong with
+    the old picture. The renderer then fills it from those (licensed photo, stock footage, stock photo)."""
+    import resolver
+    slug = card.get("slug")
+    beats = beat_entries(label, slug)
+    scenes = list(card.get("scenes") or [])
+    narration = list(card.get("narration") or [])
+    n = max(len(scenes), len(card.get("photoQueries") or []))
+    queries = (list(card.get("photoQueries") or []) + [""] * n)[:n]
+    brolls = (list(card.get("brollQueries") or []) + [""] * n)[:n]
+    rejected = list(card.get("rejectedPictures") or [])
+    names = [x for x in [card.get("photoQuery")] + list(card.get("photoFallbacks") or []) if x]
+    for i, why in zip(idx, list(reasons) + [""] * len(idx)):
+        b = beats[i] if i < len(beats) else {}
+        key = b.get("key") or (f"photo:{_photo_key(b['url'])}" if b.get("url") else "")
+        if key and key not in rejected:
+            rejected.append(key)
+        if b.get("kind") == "news":
+            card["newsFootage"] = [e for e in (card.get("newsFootage") or []) if e.get("beat") != i]
+        line = " — ".join(x for x in [scenes[i] if i < len(scenes) else "", narration[i] if i < len(narration) else ""] if x)
+        elsewhere = [x.get("query") for j, x in enumerate(beats) if j != i and x.get("kind") != "none" and x.get("query")]
+        avoid = _alternatives(queries[i]) + _alternatives(brolls[i]) + ([b["query"]] if b.get("query") else []) + elsewhere
+        fresh = resolver.suggest_slide_pictures(card.get("headline") or "", line, avoid,
+                                                why=f"the picture showed {why}" if why else "the editor said the picture didn't fit",
+                                                names=names)
+        # In the model's order of fit: named photos only when one ranks above every stock subject.
+        ranked = fresh.get("best") or ([{"kind": "photo", "subject": x} for x in fresh.get("photo") or []] +
+                                       [{"kind": "broll", "subject": x} for x in fresh.get("broll") or []])
+        first_stock = next((n for n, r in enumerate(ranked) if r.get("kind") == "broll"), len(ranked))
+        queries[i] = " | ".join(r["subject"] for r in ranked[:first_stock] if r.get("kind") == "photo")
+        brolls[i] = " | ".join(r["subject"] for r in ranked if r.get("kind") == "broll")
+        log(f"  supervisor: {slug}: slide {i + 1} gets a new picture ({why or 'did not fit'}): "
+            f"{' / '.join((fresh.get('photo') or []) + (fresh.get('broll') or [])) or 'nothing new'}")
+    card["photoQueries"], card["brollQueries"], card["rejectedPictures"] = queries, brolls, rejected
+
+
+
+def pin_slides(label, card, skip=()):
+    """Keep every slide's picture when the video is made again: the subject each slide used (in the render
+    report) goes into the card, so only the slides being replaced (`skip`) change. Without this a re-render
+    picked fresh stand-in subjects for the good slides too (Dec 24 test: an approved bulldozer clip became
+    a text slide). Newsroom footage and the owner's own clips stay pinned by file already."""
+    beats = beat_entries(label, card.get("slug"))
+    n = max(len(card.get("scenes") or []), len(card.get("photoQueries") or []))
+    queries = (list(card.get("photoQueries") or []) + [""] * n)[:n]
+    brolls = (list(card.get("brollQueries") or []) + [""] * n)[:n]
+    for i, b in enumerate(beats[:n]):
+        query, key = str(b.get("query") or "").strip(), str(b.get("key") or "")
+        if i in skip or not query or key.startswith(("own:", "news:")):
+            continue
+        if b.get("kind") == "broll" or key.startswith("pxp:"):   # stock: no named photo before it
+            queries[i], brolls[i] = "", query
+        elif b.get("kind") in ("photo", "clip"):
+            queries[i] = query
+    card["photoQueries"], card["brollQueries"] = queries, brolls
+
+def text_slides(label, card, idx):
+    """The last resort for slides whose pictures kept failing: they stay text slides (a wrong picture is
+    worse than none), and what they showed is never used again."""
+    beats = beat_entries(label, card.get("slug"))
+    rejected = list(card.get("rejectedPictures") or [])
+    for i in idx:
+        key = (beats[i].get("key") if i < len(beats) else "") or ""
+        if key and key not in rejected:
+            rejected.append(key)
+    card["rejectedPictures"] = rejected
+    card["textSlides"] = sorted(set(card.get("textSlides") or []) | set(idx))
+
+
+def flagged_slides(label, card, v, log, again=False):
+    """(slide indices, reasons) of the flagged slides that show a picture. A flag that matches no picture
+    slide (a text slide, the opening or closing card) is kept as a note, not acted on."""
+    slug = card.get("slug")
+    caps = list(v.get("bad_slides") or [])
+    if not caps:
+        return [], []
+    log(f"  supervisor: {slug}: {'still flagged' if again else 'slides flagged'}: {'; '.join(caps)[:200]}")
+    why = dict(zip(caps, list(v.get("slide_reasons") or []) + [""] * len(caps)))
+    pics = picture_slides(label, slug)
+    idx, reasons = [], []
+    for cap in caps:
+        for i in slide_indices(card, [cap]):
+            if i in pics and i not in idx:
+                idx.append(i)
+                reasons.append(str(why.get(cap) or "")[:120])
+    if not idx:
+        v.setdefault("problems", []).append("Slide flag matched no slide picture: " + "; ".join(caps)[:120])
+        v["bad_slides"] = []
+    return idx, reasons
+
+
+def empty_slides(label, card):
+    """Video slides that went out as text although nothing forced them to (no picture was found)."""
+    forced = set(card.get("textSlides") or [])
+    n = len([s for s in card.get("scenes") or [] if str(s).strip()])
+    return [i for i, k in enumerate(beat_kinds(label, card.get("slug"))[:n]) if k == "none" and i not in forced]
+
 
 def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=print):
     """Check every pending post of this run; repair what can be repaired; hold the rest.
@@ -658,6 +811,8 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
             cards[slug]["photoFallbacks"] = subjects
             summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: new photo subjects ({source})")
         if need:
+            for slug in need:
+                pin_slides(label, cards[slug])
             _save_json(cards_path, spec)
             log(f"  supervisor: re-rendering {len(need)} photo-less card(s): {', '.join(need)}")
             rerender(label, need, log)
@@ -681,7 +836,15 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
                                       "reason": "; ".join(verdicts[slug].get("problems", []))[:300]}
                 card["photoUrl"], card["articleUrl"] = None, None
                 card["photoQuery"], card["photoFallbacks"] = subjects[0], subjects[1:]
+                # A stock main photo (the renderer's last try) is never picked again for this card.
+                shown = (_load_json(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), {}).get("photo") or {})
+                if shown.get("source") == "stock" and shown.get("id"):
+                    rejected = card.setdefault("rejectedPictures", [])
+                    if f"pxp:{shown['id']}" not in rejected:
+                        rejected.append(f"pxp:{shown['id']}")
                 summary["repaired"].append(f"{card.get('headline', slug)[:60]}: wrong photo replaced (new subjects: {', '.join(subjects[:3])})")
+            for slug in wrong:
+                pin_slides(label, cards[slug])
             _save_json(cards_path, spec)
             log(f"  supervisor: re-rendering {len(wrong)} card(s) with a wrong photo: {', '.join(wrong)}")
             rerender(label, wrong, log)
@@ -689,73 +852,72 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
             f, stories = run_checks()
             again, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in wrong if s in stories}), log)
             verdicts.update(again)
-        # REPAIR 3: video slides whose photo doesn't fit become text slides (their photo subject is
-        # cleared) and the video is rendered once more. A wrong picture is worse than none.
-        bad = {}
-        for slug, v in verdicts.items():
-            card = cards.get(slug)
-            if not card or slug in repaired or not card.get("scenes"):
-                continue
-            idx = slide_indices(card, v.get("bad_slides") or [])
-            if idx:
-                bad[slug] = idx
+        # REPAIR 3: every slide should show a picture that fits (owner, Dec 24: "every card should at least
+        # have a good corresponding image or footage"). A slide whose picture the editor flagged gets a NEW
+        # one - the flagged picture is never used again and a model picks fresh subjects, told what was
+        # wrong - and the video is made and looked at again, at most twice. Only the flagged slides change.
+        # A slide still flagged after that becomes a text slide (a wrong picture is worse than none).
+        def flagged(vs, again=False):
+            out = {}
+            for slug, v in vs.items():
+                card = cards.get(slug)
+                if not card or not card.get("scenes") or not card.get("video"):
+                    continue
+                idx, reasons = flagged_slides(label, card, v, log, again=again)
+                if idx:
+                    out[slug] = (idx, reasons)
+            return out
+
+        bad = flagged(verdicts)
         if bad and fix and not dry_run:
-            for slug, idx in bad.items():
-                n = len(cards[slug]["scenes"])
-                queries = list(cards[slug].get("photoQueries") or [])
-                queries += [""] * (n - len(queries))
-                brolls = list(cards[slug].get("brollQueries") or [])
-                brolls += [""] * (n - len(brolls))
-                try:   # what each slide showed: a bad photo goes (stock footage may take its place); bad footage goes too
-                    kinds = [b.get("kind") for b in json.load(open(os.path.join(
-                        CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8")).get("beats", [])]
-                except (OSError, ValueError):
-                    kinds = []
-                for i in idx:
-                    if i < len(kinds) and kinds[i] == "broll":
-                        brolls[i] = ""
-                    else:
-                        queries[i] = ""
-                cards[slug]["photoQueries"] = queries
-                if cards[slug].get("brollQueries"):
-                    cards[slug]["brollQueries"] = brolls
-                summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: {len(idx)} slide photo(s) that didn't fit "
-                                           "replaced with text slides")
-            _save_json(cards_path, spec)
-            log(f"  supervisor: re-rendering {len(bad)} video(s) with unfitting slide photos: {', '.join(bad)}")
-            rerender(label, list(bad), log)
-            repaired |= set(bad)
-            f, stories = run_checks()
-            # Strict: look again, and a video that still shows an unfitting photo is not posted as video.
-            again, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in bad if s in stories}), log)
-            # RESCUE: rather than a silent photo post, make the video once more with EVERY slide a text
-            # slide over the story's own (already approved) photo - voiced as before, or the music edition
-            # if the voice is out - and look once more. Only if that still fails does the card image go
-            # out (owner, Dec 24: a story that needs attention should still go out with sound; Dec 22-23
-            # lost three Reels to one unfitting slide each).
-            rescue = [slug for slug, v in again.items() if v.get("bad_slides") and cards.get(slug)]
-            if rescue:
-                for slug in rescue:
-                    n = len(cards[slug].get("scenes") or [])
-                    cards[slug]["photoQueries"] = [""] * n
-                    if cards[slug].get("brollQueries"):
-                        cards[slug]["brollQueries"] = [""] * n
-                    summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: slides re-made as text "
-                                               "slides over the story photo")
+            again = {}
+            for round_no in (1, 2):
+                for slug, (idx, reasons) in bad.items():
+                    # It is made again anyway, so its empty slides get a new try as well.
+                    gaps = [i for i in empty_slides(label, cards[slug]) if i not in idx]
+                    pin_slides(label, cards[slug], skip=set(idx) | set(gaps))
+                    replace_slides(label, cards[slug], idx + gaps, reasons + ["no picture was found"] * len(gaps), log)
+                    summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: {len(idx)} slide picture(s) that "
+                                               f"didn't fit replaced with new ones")
                 _save_json(cards_path, spec)
-                log(f"  supervisor: re-making {len(rescue)} video(s) with text slides only: {', '.join(rescue)}")
-                rerender(label, rescue, log)
+                log(f"  supervisor: re-rendering {len(bad)} video(s) with new slide pictures (round {round_no}): {', '.join(bad)}")
+                rerender(label, list(bad), log)
+                repaired |= set(bad)
                 f, stories = run_checks()
-                third, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in rescue if s in stories}), log)
-                again.update({s: v for s, v in third.items() if s in again})
+                looked, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in bad if s in stories}), log)
+                again.update(looked)
+                bad = flagged(looked, again=True)
+                if not bad:
+                    break
+            if bad:
+                # LAST RESORT for the slides that still don't fit: text slides (only those slides), made and
+                # looked at once more. Only if that still fails does the card image go out instead.
+                for slug, (idx, _reasons) in bad.items():
+                    pin_slides(label, cards[slug], skip=set(idx))
+                    text_slides(label, cards[slug], idx)
+                    summary["repaired"].append(f"{cards[slug].get('headline', slug)[:60]}: {len(idx)} slide(s) made text slides "
+                                               "after two new pictures didn't fit")
+                _save_json(cards_path, spec)
+                log(f"  supervisor: making the still-flagged slides text slides: {', '.join(bad)}")
+                rerender(label, list(bad), log)
+                f, stories = run_checks()
+                last, _engine = ai_review(label, build_review_packet(label, {s: stories[s] for s in bad if s in stories}), log)
+                flagged(last, again=True)   # flags on the new text slides match no picture: they become notes
+                again.update(last)
             for slug, v in again.items():
                 verdicts[slug] = v
                 if v.get("bad_slides"):
                     still = "; ".join(v["bad_slides"])[:120]
-                    f.add_story(slug, WARN, f"slide photos still don't fit after a repair ({still}) - posting the card image")
+                    f.add_story(slug, WARN, f"slide pictures still don't fit after a repair ({still}) - posting the card image")
                     for idx, it in pending:
                         if slug_of(it) == slug and it.get("video"):
                             it["video"] = None   # the card image goes out instead of the flawed video
+        for slug, card in cards.items():
+            if card.get("video") and any(slug_of(it) == slug for _i, it in pending):
+                gaps = empty_slides(label, card)
+                if gaps:
+                    f.add_story(slug, WARN, f"{len(gaps)} slide(s) found no fitting picture and show text only "
+                                            f"(slide {', '.join(str(i + 1) for i in gaps)})")
         for slug, v in verdicts.items():
             for msg in v.get("problems", [])[:3]:
                 f.add_story(slug, HOLD if v.get("verdict") == "hold" else WARN, f"editor: {msg}")

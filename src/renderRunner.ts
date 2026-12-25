@@ -18,23 +18,75 @@ const SERVER = 'http://localhost:5198';
 // Stock b-roll for a video slide, via the PC voice helper (it downloads from Pexels once and serves the
 // file with CORS + byte ranges, so the canvas stays clean and the clip can seek).
 const HELPER = 'http://127.0.0.1:5199';
-// `used`: the stock clips this video already shows (no clip twice in one video); the pick is added.
-async function stockClip(query: string, line: string, used: Set<string>): Promise<BeatClip | null> {
-  const request = `${HELPER}/stockclip?q=${encodeURIComponent(query)}&line=${encodeURIComponent(line.slice(0, 400))}` +
-    `&exclude=${encodeURIComponent([...used].join(','))}`;
-  const response = await fetch(request, { signal: AbortSignal.timeout(80_000) }).catch(() => null);
+
+// The alternatives in one slide subject, in order: "fire engine spraying water | firefighters hose".
+function alternatives(query?: string | null): string[] {
+  const seen = new Set<string>();
+  return (query ?? '').split('|').map((part) => part.trim()).filter((part) => {
+    const key = part.toLowerCase();
+    if (!part || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function helperQuery(query: string, line: string, used: Set<string>, story: string) {
+  return `q=${encodeURIComponent(query)}&line=${encodeURIComponent(line.slice(0, 400))}` +
+    `&story=${encodeURIComponent(story.slice(0, 200))}&exclude=${encodeURIComponent([...used].join(','))}`;
+}
+
+// `used`: the stock clips this video already shows or the supervisor rejected; the pick is added. The
+// helper has a model look at the clip before it is used (no wrong country, no stand-ins for real people).
+async function stockClip(query: string, line: string, used: Set<string>, story = ''): Promise<{ clip: BeatClip; id: string } | null> {
+  const response = await fetch(`${HELPER}/stockclip?${helperQuery(query, line, used, story)}`, { signal: AbortSignal.timeout(200_000) }).catch(() => null);
   if (!response?.ok) return null;
   const { url, label, id } = (await response.json()) as { url?: string; label?: string; id?: string };
   if (!url) return null;
   const video = await loadClipVideo(url).catch(() => null);
   if (!video) return null;
   if (id) used.add(String(id));
-  return { video, label: label || 'Pexels stock', start: 0 };
+  return { clip: { video, label: label || 'Pexels stock', start: 0 }, id: String(id ?? '') };
+}
+
+// A generic stock photo of what a slide's line shows, for a slide no footage or licensed photo fits
+// (looked at by a model first, like the clips). Pexels needs no credit.
+async function stockPhoto(query: string, line: string, used: Set<string>, story = ''): Promise<{ image: HTMLImageElement; id: string; url: string } | null> {
+  const response = await fetch(`${HELPER}/stockphoto?${helperQuery(query, line, used, story)}`, { signal: AbortSignal.timeout(200_000) }).catch(() => null);
+  if (!response?.ok) return null;
+  const { url, id } = (await response.json()) as { url?: string; id?: string };
+  if (!url) return null;
+  const image = await loadImage(url, true, 30_000).catch(() => null);
+  if (!image) return null;
+  if (id) used.add(String(id));
+  return { image, id: String(id ?? ''), url };
+}
+
+// Fresh picture subjects for a slide nothing else filled: named ones (licensed photo search) and generic
+// ones (stock). The helper asks a model, told the story's own names so it never guesses a person's name.
+type SlideSubject = { kind: 'photo' | 'broll'; subject: string };
+async function slideSubjects(story: string, line: string, avoid: string[], names: string[]): Promise<SlideSubject[]> {
+  const request = `${HELPER}/slidesubjects?story=${encodeURIComponent(story.slice(0, 200))}&line=${encodeURIComponent(line.slice(0, 400))}` +
+    `&avoid=${encodeURIComponent(avoid.join('|'))}&names=${encodeURIComponent(names.join('|'))}`;
+  const response = await fetch(request, { signal: AbortSignal.timeout(90_000) }).catch(() => null);
+  if (!response?.ok) return [];
+  const data = (await response.json().catch(() => ({}))) as { best?: SlideSubject[] };
+  return (data.best ?? []).filter((item) => item && item.subject && (item.kind === 'photo' || item.kind === 'broll'));
+}
+
+// A model looks at a named subject's photo (or a clip's poster frame) before it goes on a slide: the right
+// subject can still be the wrong picture for the line. No answer from the helper = not refused.
+async function looksRight(url: string, query: string, line: string, story: string): Promise<boolean> {
+  const request = `${HELPER}/looknamed?url=${encodeURIComponent(url)}&q=${encodeURIComponent(query)}` +
+    `&line=${encodeURIComponent(line.slice(0, 400))}&story=${encodeURIComponent(story.slice(0, 200))}`;
+  const response = await fetch(request, { signal: AbortSignal.timeout(90_000) }).catch(() => null);
+  if (!response?.ok) return true;
+  const data = (await response.json().catch(() => ({}))) as { ok?: boolean };
+  return data.ok !== false;
 }
 
 // The owner's own footage (footage/ on the PC, named for what it shows): real video of the story,
 // used ahead of every other picture when its name matches the slide. Same helper, same clip format.
-async function ownClip(query: string, line: string, used: Set<string>): Promise<BeatClip | null> {
+async function ownClip(query: string, line: string, used: Set<string>): Promise<{ clip: BeatClip; id: string } | null> {
   const request = `${HELPER}/ownclip?q=${encodeURIComponent(query)}&line=${encodeURIComponent(line.slice(0, 400))}` +
     `&exclude=${encodeURIComponent([...used].join(','))}`;
   const response = await fetch(request, { signal: AbortSignal.timeout(150_000) }).catch(() => null);
@@ -44,7 +96,7 @@ async function ownClip(query: string, line: string, used: Set<string>): Promise<
   const video = await loadClipVideo(url).catch(() => null);
   if (!video) return null;
   if (id) used.add(String(id));
-  return { video, label: label || 'GreaterNews footage', start: 0, credit: label || 'GreaterNews footage' };
+  return { clip: { video, label: label || 'GreaterNews footage', start: 0, credit: label || 'GreaterNews footage' }, id: String(id ?? '') };
 }
 
 // The real music tracks in public/music/ (tracks.json with a "mood" per track), read once per render.
@@ -96,6 +148,14 @@ type CardSpec = {
   photoQueries?: (string | null)[];
   brollQueries?: string[]; // per scene: a generic stock-VIDEO subject for slides with no fitting photo
   clips?: boolean; // false = never use news clips for this card's beats (photos only)
+  // Real footage of the story from newsrooms that license it for reuse (Creative Commons, e.g. 3News on
+  // YouTube), found, checked and cut per slide on the PC by scripts/news_footage.py before the render.
+  newsFootage?: Array<{ file: string; beat: number; credit?: string; shows?: string; source?: string }>;
+  // Written by the supervisor (scripts/supervisor.py): pictures its editor rejected for this video
+  // ("photo:<url key>", "px:<Pexels clip id>", "pxp:<Pexels photo id>", "clip:<Commons title>",
+  // "news:<file>", "own:<id>"), never used again; and slides that must stay text (its last resort).
+  rejectedPictures?: string[];
+  textSlides?: number[];
   motion?: 'subtle' | 'dynamic' | 'minimal';
   sound?: VideoSound;
   music?: string; // a track in public/music/ (file name) or a full URL — overrides the synth bed
@@ -165,11 +225,11 @@ async function loadRemoteImage(url: string) {
 
 // What the renderer did for each card — read by the supervisor (scripts/supervisor.py) before
 // anything is scheduled: where the photo came from (or that there is none), each beat's media.
-type PhotoSource = 'photoUrl' | 'justice' | 'article' | 'search' | 'fallback' | 'none';
+type PhotoSource = 'photoUrl' | 'justice' | 'article' | 'search' | 'fallback' | 'stock' | 'none';
 type RenderReport = {
   slug: string;
-  photo: { source: PhotoSource; query?: string; credit: string; url?: string };
-  beats: Array<{ query: string; kind: 'clip' | 'photo' | 'broll' | 'none'; credit?: string; url?: string; repeat?: boolean }>;
+  photo: { source: PhotoSource; query?: string; credit: string; url?: string; id?: string };
+  beats: Array<{ query: string; kind: 'clip' | 'news' | 'photo' | 'broll' | 'none'; credit?: string; url?: string; key?: string }>;
   files: string[];
   errors: string[];
   look?: string; // the card style and slide layout this card was drawn with
@@ -293,6 +353,31 @@ async function run() {
             break;
           }
         }
+        // Last try before the placeholder (owner, Dec 24: "every card should at least have a good
+        // corresponding image"): a generic stock photo of what the story is about, looked at by a model
+        // first. The writer's first b-roll subject, else fresh subjects (never for a story deliberately
+        // left without a photo subject). A stock photo the editor rejected comes back as "pxp:<id>".
+        if (!photo) {
+          const rejectedStock = new Set((card.rejectedPictures ?? []).filter((key) => key.startsWith('pxp:')).map((key) => key.slice(4)));
+          const story = card.headline ?? '';
+          const line = [card.headline, card.subline].filter(Boolean).join(' — ');
+          const generic = alternatives(card.brollQueries?.[0] ?? '');
+          if (!generic.length && card.photoQuery) {
+            const names = [card.photoQuery, ...(card.photoFallbacks ?? [])].filter((name): name is string => !!name && !!name.trim());
+            const fresh = await slideSubjects(story, line, [...tried], names);
+            generic.push(...fresh.filter((item) => item.kind === 'broll').map((item) => item.subject));
+          }
+          for (const query of generic.slice(0, 3)) {
+            const found = await withTimeout(stockPhoto(query, line, rejectedStock, story), 210_000).catch(() => null);
+            if (found) {
+              photo = found.image;
+              photoCredit = '';
+              report.photo = { source: 'stock', query, credit: '', url: found.url, id: found.id };
+              log(`${card.slug}: photo via stock "${query}" (looked at first)`, 'ok');
+              break;
+            }
+          }
+        }
         if (!photo) {
           log(`${card.slug}: NO PHOTO — placeholder used (the supervisor will hold or repair this card)`, 'err');
         }
@@ -350,87 +435,133 @@ async function run() {
       }
 
       if (card.video && videoExportSupported()) {
-        // Per-beat media from its photoQuery: REAL news footage when a free-to-reuse clip names the
-        // subject and is recent (Wikimedia Commons — see newsClips.ts; strict match), otherwise a
-        // licensed photo (falls back to the main photo). `clips: false` on a card turns clips off.
-        let beatPhotos: BeatMedia[] = [];
-        const usedClips = new Set<string>();
-        log(`${card.slug}: picking beat media for ${card.photoQueries?.length ?? 0} beat(s)…`);
-        // Real footage first: the owner's own clips (one at a time, so two slides never get the same one).
-        const ownMedia: (BeatClip | null)[] = [];
-        const usedOwn = new Set<string>();
-        const slideCount = Math.min(6, Math.max(card.photoQueries?.length ?? 0, (card.scenes ?? []).filter((scene) => scene.trim()).length));
-        for (let index = 0; index < slideCount; index += 1) {
-          const line = [card.scenes?.[index], card.narration?.[index]].filter(Boolean).join(' — ');
-          const own = await withTimeout(ownClip(card.photoQueries?.[index] ?? '', line, usedOwn), 160_000).catch(() => null);
-          ownMedia[index] = own;
-          if (own) log(`${card.slug}: beat ${index + 1} uses your own footage (${own.label})`, 'ok');
-        }
-        if (card.photoQueries?.length || ownMedia.some(Boolean)) {
-          beatPhotos = await Promise.all(
-            Array.from({ length: Math.max(card.photoQueries?.length ?? 0, ownMedia.length) }, (_, index) => card.photoQueries?.[index] ?? null).map(async (query, index): Promise<BeatMedia> => {
-              if (ownMedia[index]) return ownMedia[index];
-              if (!query) return null;
-              if (card.clips !== false) {
-                // Bounded: a stuck lookup falls back to a photo instead of freezing every card after it.
-                const clip = await withTimeout(findBestClip(query, { strict: true, used: usedClips }), 45_000).catch(() => null);
-                if (clip) {
-                  log(`${card.slug}: beat clip "${query}" — ${clip.title} (${clip.label})`, 'ok');
-                  return { video: clip.video, label: clip.label, start: clip.start, credit: clip.credit };
-                }
-              }
-              const best = await withTimeout(findBestPhoto(query), 45_000).catch(() => null);
-              if (best) log(`${card.slug}: beat photo "${query}" — ${best.credit}`, 'ok');
-              return best?.image ?? null;
-            }),
-          );
-          // No picture twice in one video (the 2 Dec rate-cut video showed "Bank of Ghana" and "cedi"
-          // photos twice each): a beat whose photo is already on screen elsewhere — the card's own
-          // photo included — looks again for a different one of the same subject.
-          const seen = new Set<string>(photo ? [photoKey(photo.src)] : []);
-          for (let index = 0; index < beatPhotos.length; index += 1) {
-            const media = beatPhotos[index];
-            const query = card.photoQueries?.[index] ?? '';
-            if (isBeatClip(media)) {
-              report.beats.push({ query, kind: 'clip', credit: media.credit ?? media.label }); // "by · licence · page": credited in the post text when the licence asks
-              continue;
-            }
-            if (!media) {
-              report.beats.push({ query, kind: 'none' });
-              continue;
-            }
-            const image = media;
-            if (seen.has(photoKey(image.src))) {
-              // Never the same picture twice, and no second-best search for "another" photo: that is
-              // how an unrelated World Bank photo reached a Dec 2026 budget video. A text slide instead.
-              beatPhotos[index] = null;
-              report.beats.push({ query, kind: 'none', repeat: true });
-              log(`${card.slug}: beat ${index + 1} photo was a repeat — text slide`, 'ok');
-              continue;
-            }
-            seen.add(photoKey(image.src));
-            report.beats.push({ query, kind: 'photo', url: image.src });
-          }
-        }
-        // Moving pictures beat stills: a slide left without a fitting photo gets stock footage of what its
-        // line describes (brollQueries, e.g. "fire engine spraying water"), labelled as illustrative so
-        // nobody takes it for the event itself. The PC helper fetches it (the Pexels key stays local).
+        // Every slide gets a picture that fits it (owner, Dec 24: "every card should at least have a good
+        // corresponding image or footage"). In order: the owner's own footage; licensed newsroom footage of the
+        // story; a Commons clip or licensed photo of the slide's named subject; stock footage of what its line
+        // shows; a stock photo of it (stock picks are looked at by a model first); then fresh subjects from a
+        // model, tried the same way. photoQueries / brollQueries may hold alternatives ("a | b"). No picture
+        // shows twice, pictures the supervisor rejected are never used again, and its textSlides stay text.
         const sceneCount = (card.scenes ?? []).filter((scene) => scene.trim()).length;
-        const usedStock = new Set<string>();
-        for (let index = 0; index < Math.min(sceneCount, 6); index += 1) {
-          const query = (card.brollQueries?.[index] ?? '').trim();
-          if (beatPhotos[index] || !query) continue;
-          const line = [card.scenes?.[index], card.narration?.[index]].filter(Boolean).join(' — ');
-          const clip = await withTimeout(stockClip(query, line, usedStock), 90_000).catch(() => null);
-          if (!clip) {
-            log(`${card.slug}: no stock footage for "${query}" — text slide`);
+        const slideCount = Math.min(6, Math.max(card.photoQueries?.length ?? 0, sceneCount));
+        const beatPhotos: BeatMedia[] = Array.from({ length: slideCount }, () => null);
+        report.beats = Array.from({ length: slideCount }, (_, index) => ({ query: card.photoQueries?.[index] ?? '', kind: 'none' as const }));
+        const rejected = new Set(card.rejectedPictures ?? []);
+        const rejectedAs = (prefix: string) => [...rejected].filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
+        const textOnly = new Set(card.textSlides ?? []);
+        const open = (index: number) => !beatPhotos[index] && !textOnly.has(index);
+        const lineOf = (index: number) => [card.scenes?.[index], card.narration?.[index]].filter(Boolean).join(' — ');
+        const story = card.headline ?? '';
+        const names = [card.photoQuery, ...(card.photoFallbacks ?? [])].filter((name): name is string => !!name && !!name.trim());
+        log(`${card.slug}: picking pictures for ${slideCount} slide(s)…`);
+
+        // 1. The owner's own footage, one slide at a time (two slides never get the same clip).
+        const usedOwn = new Set<string>(rejectedAs('own:'));
+        for (let index = 0; index < slideCount; index += 1) {
+          if (!open(index)) continue;
+          const own = await withTimeout(ownClip(card.photoQueries?.[index] ?? '', lineOf(index), usedOwn), 160_000).catch(() => null);
+          if (!own) continue;
+          beatPhotos[index] = own.clip;
+          report.beats[index] = { query: report.beats[index].query, kind: 'clip', credit: own.clip.credit ?? own.clip.label, key: `own:${own.id}` };
+          log(`${card.slug}: slide ${index + 1} uses your own footage (${own.clip.label})`, 'ok');
+        }
+
+        // 2. Real footage of the story from a newsroom that licenses it for reuse (newsFootage, cut on the PC).
+        for (const entry of card.newsFootage ?? []) {
+          const beat = Number(entry?.beat);
+          if (!entry?.file || !Number.isInteger(beat) || beat < 0 || beat >= slideCount || !open(beat) || rejected.has(`news:${entry.file}`)) continue;
+          const video = await loadClipVideo(`${HELPER}/stockfile/${encodeURIComponent(entry.file)}`).catch(() => null);
+          if (!video) {
+            log(`${card.slug}: news footage ${entry.file} would not load — skipped`);
             continue;
           }
-          beatPhotos[index] = clip;
-          const entry = report.beats.find((beat, i) => i === index);
-          if (entry) Object.assign(entry, { kind: 'broll', credit: clip.label, query });
-          else report.beats[index] = { query, kind: 'broll', credit: clip.label };
-          log(`${card.slug}: b-roll "${query}" (${clip.label})`, 'ok');
+          const credit = entry.credit || 'news footage';
+          beatPhotos[beat] = { video, label: credit, start: 0, credit, source: 'news' };
+          report.beats[beat] = { query: entry.shows ?? '', kind: 'news', credit, key: `news:${entry.file}` };
+          log(`${card.slug}: slide ${beat + 1} uses real footage (${credit.split(' · ')[0]}: ${entry.shows ?? ''})`, 'ok');
+        }
+
+        // 3. The slide's named subject: a Commons clip, else a licensed photo that isn't on screen already.
+        const usedClips = new Set<string>(rejectedAs('clip:'));
+        const onScreen = new Set<string>([...(photo ? [photoKey(photo.src)] : []), ...rejectedAs('photo:')]);
+        // Each pick is looked at by a model first (helper); a refused one is never tried again in this video.
+        const namedPicture = async (index: number, query: string) => {
+          if (card.clips !== false) {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const clip = await withTimeout(findBestClip(query, { strict: true, used: usedClips }), 45_000).catch(() => null);
+              if (!clip) break;
+              if (clip.poster && !(await looksRight(clip.poster, query, lineOf(index), story))) {
+                log(`${card.slug}: slide ${index + 1} clip "${clip.title}" doesn't suit the line — looking again`);
+                continue;   // findBestClip put its title in usedClips: the next try skips it
+              }
+              beatPhotos[index] = { video: clip.video, label: clip.label, start: clip.start, credit: clip.credit };
+              report.beats[index] = { query, kind: 'clip', credit: clip.credit, key: `clip:${clip.title}` };
+              log(`${card.slug}: slide ${index + 1} clip "${query}" — ${clip.title} (${clip.label})`, 'ok');
+              return true;
+            }
+          }
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const best = await withTimeout(findBestPhoto(query, { exclude: onScreen }), 45_000).catch(() => null);
+            if (!best) return false;
+            onScreen.add(photoKey(best.url));
+            if (!(await looksRight(best.url, query, lineOf(index), story))) {
+              log(`${card.slug}: slide ${index + 1} photo for "${query}" doesn't suit the line — looking again`);
+              continue;
+            }
+            beatPhotos[index] = best.image;
+            report.beats[index] = { query, kind: 'photo', url: best.url, credit: best.credit, key: `photo:${photoKey(best.url)}` };
+            log(`${card.slug}: slide ${index + 1} photo "${query}" — ${best.credit}`, 'ok');
+            return true;
+          }
+          return false;
+        };
+        for (let index = 0; index < slideCount; index += 1) {
+          for (const query of alternatives(card.photoQueries?.[index])) {
+            if (!open(index) || (await namedPicture(index, query))) break;
+          }
+        }
+
+        // 4. Stock footage of what the line shows, else 5. a stock photo of it.
+        const usedStock = new Set<string>(rejectedAs('px:'));
+        const usedStockPhotos = new Set<string>(rejectedAs('pxp:'));
+        const stockPicture = async (index: number, subjects: string[]) => {
+          for (const query of subjects) {
+            const found = await withTimeout(stockClip(query, lineOf(index), usedStock, story), 210_000).catch(() => null);
+            if (found) {
+              beatPhotos[index] = found.clip;
+              report.beats[index] = { query, kind: 'broll', credit: found.clip.label, key: `px:${found.id}` };
+              log(`${card.slug}: slide ${index + 1} b-roll "${query}"`, 'ok');
+              return true;
+            }
+          }
+          for (const query of subjects) {
+            const found = await withTimeout(stockPhoto(query, lineOf(index), usedStockPhotos, story), 210_000).catch(() => null);
+            if (found) {
+              beatPhotos[index] = found.image;
+              report.beats[index] = { query, kind: 'photo', url: found.url, credit: 'Pexels', key: `pxp:${found.id}` };
+              log(`${card.slug}: slide ${index + 1} stock photo "${query}"`, 'ok');
+              return true;
+            }
+          }
+          return false;
+        };
+        for (let index = 0; index < slideCount; index += 1) {
+          if (open(index)) await stockPicture(index, alternatives(card.brollQueries?.[index]));
+        }
+
+        // 6. Still nothing: fresh subjects from a model (named ones as licensed photos, generic ones as stock).
+        for (let index = 0; index < slideCount; index += 1) {
+          if (!open(index)) continue;
+          // Told what the other slides already show, so five slides don't all get a gavel.
+          const elsewhere = report.beats.filter((beat, other) => other !== index && beat.kind !== 'none' && beat.query).map((beat) => beat.query);
+          const tried = [...alternatives(card.photoQueries?.[index]), ...alternatives(card.brollQueries?.[index]), ...elsewhere];
+          const fresh = await withTimeout(slideSubjects(story, lineOf(index), tried, names), 95_000).catch(() => [] as SlideSubject[]);
+          log(`${card.slug}: slide ${index + 1} had no picture — trying ${fresh.map((item) => item.subject).join(' / ') || 'nothing new'}`);
+          for (const item of fresh) {
+            if (!open(index)) break;
+            if (item.kind === 'photo') await namedPicture(index, item.subject);
+            else await stockPicture(index, [item.subject]);
+          }
+          if (open(index)) log(`${card.slug}: slide ${index + 1} found no fitting picture — text slide`, 'err');
         }
         const hasClips = beatPhotos.some(isBeatClip);
         log(`${card.slug}: beat media ready (${beatPhotos.filter(isBeatClip).length} clip(s), ${beatPhotos.filter((m) => m && !isBeatClip(m)).length} photo(s)) — exporting video…`);

@@ -257,6 +257,14 @@ def footage_credits(label, it):
         return []
     out = []
     for beat in report.get("beats", []):
+        if beat.get("kind") == "news" and beat.get("credit"):
+            # "3News · YouTube · CC BY 3.0 · youtu.be/ID" (news_footage.py): CC BY asks for the name, the
+            # licence and where the video is.
+            name, site, lic, where = ([x.strip() for x in str(beat["credit"]).split(" · ")] + ["", "", "", ""])[:4]
+            line = f"{name} on {site or 'YouTube'} ({lic or 'CC BY'}" + (f", {where})" if where else ")")
+            if line not in out:
+                out.append(line)
+            continue
         if beat.get("kind") != "clip" or not beat.get("credit"):
             continue
         parts = [x.strip() for x in str(beat["credit"]).split(" · ")]
@@ -270,6 +278,31 @@ def footage_credits(label, it):
             out.append(line)
     return out
 
+
+
+def photo_credits(label, it):
+    """Credits for the licensed photos on this item's video slides ("Photo: Author (CC BY-SA 4.0)" in the
+    render report): CC BY and BY-SA ask for one. Pexels and public-domain photos need none, and the main
+    photo's credit is printed on the card itself."""
+    slug = os.path.basename(it.get("video") or "").rsplit("_9x16", 1)[0]
+    try:
+        report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for beat in report.get("beats", []):
+        if beat.get("kind") != "photo":
+            continue
+        m = re.match(r"Photo:\s*(.+?)\s*\(([^()]+)\)\s*$", str(beat.get("credit") or ""))
+        if not m:   # "Pexels", or no licence named
+            continue
+        by, lic = m.group(1).strip(), m.group(2).strip()
+        if not lic or lic.lower() in NO_CREDIT_NEEDED or lic.lower().startswith(("pd", "cc0", "public domain")):
+            continue
+        line = f"{by} ({lic})"
+        if line not in out:
+            out.append(line)
+    return out
 
 def music_credit(label, it):
     """The credit a CC BY music bed asks for (public/music/tracks.json "credit"), from the render report."""
@@ -332,8 +365,23 @@ def add_footage_credits(label, notes):
         text = it.get("text") or ""
         add = []
         credits = footage_credits(label, it)
-        if credits and "🎥 Footage:" not in text:
-            add.append("🎥 Footage: " + "; ".join(credits))
+        footage_line = "🎥 Footage: " + "; ".join(credits) if credits else ""
+        old_lines = [ln for ln in text.split("\n") if ln.startswith("🎥 Footage:")]
+        if old_lines and old_lines != [footage_line]:   # re-rendered since: credit what the video shows now
+            text = "\n".join(ln for ln in text.split("\n") if not ln.startswith("🎥 Footage:"))
+            it["text"] = text
+            changed = True
+        if footage_line and "🎥 Footage:" not in text:
+            add.append(footage_line)
+        photos = photo_credits(label, it)
+        photos_line = "📷 Photos: " + "; ".join(photos) if photos else ""
+        old_photos = [ln for ln in text.split("\n") if ln.startswith("📷 Photos:")]
+        if old_photos and old_photos != [photos_line]:   # re-rendered since: credit what the slides show now
+            text = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📷 Photos:"))
+            it["text"] = text
+            changed = True
+        if photos_line and "📷 Photos:" not in text:
+            add.append(photos_line)
         music = music_credit(label, it)
         if music and "🎵 Music:" not in text:
             add.append("🎵 Music: " + music)
@@ -348,6 +396,82 @@ def add_footage_credits(label, notes):
     if changed:
         with open(p, "w", encoding="utf-8", newline="\n") as h:
             json.dump(queue, h, indent=2, ensure_ascii=False)
+
+
+def uses_news_footage(label, it):
+    """Names of the newsrooms whose licensed footage this item's video shows (render report)."""
+    slug = os.path.basename(it.get("video") or "").rsplit("_9x16", 1)[0]
+    try:
+        report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return sorted({str(b.get("credit") or "").split(" · ")[0] for b in report.get("beats", []) if b.get("kind") == "news"})
+
+
+def copyright_watch(label, notes, problems, wait_minutes=8):
+    """Facebook scans every upload against protected videos (Rights Manager). A scheduled Reel that uses
+    licensed newsroom footage and still matches someone's protected video is pulled before it goes live,
+    its card image is scheduled for the same minute instead, and that newsroom's footage isn't used again."""
+    p = os.path.join(CONTENT, f"queue_{label}.json")
+    try:
+        queue = json.load(open(p, encoding="utf-8"))
+        token = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))["facebook"]["page_token"]
+    except (OSError, ValueError, KeyError):
+        return
+    watch = {it["postId"]: it for it in queue.get("items", [])
+             if it.get("platform") == "facebook" and it.get("status") == "scheduled" and it.get("postId")
+             and it.get("video") and uses_news_footage(label, it)}
+    if not watch:
+        return
+    graph = "https://graph.facebook.com/v21.0"
+    done, deadline = {}, time.time() + wait_minutes * 60
+    while len(done) < len(watch) and time.time() < deadline:
+        for vid in [v for v in watch if v not in done]:
+            try:
+                st = ((requests.get(f"{graph}/{vid}", params={"fields": "status", "access_token": token}, timeout=30)
+                       .json().get("status") or {}).get("copyright_check_status") or {})   # {status, matches_found}
+            except (requests.RequestException, ValueError):
+                continue
+            if str(st.get("status") or "").lower() == "complete":
+                done[vid] = st
+        if len(done) < len(watch):
+            time.sleep(30)
+    repost = False
+    for vid, it in watch.items():
+        names = uses_news_footage(label, it)
+        who = ", ".join(names)
+        if vid not in done:
+            notes.append(f"Facebook's copyright scan hadn't finished for '{headline_of(it)[:50]}' ({who} footage) "
+                         "after 8 minutes: check it in Meta Business Suite before it goes live.")
+            continue
+        if not done[vid].get("matches_found"):
+            continue
+        try:
+            requests.delete(f"{graph}/{vid}", params={"access_token": token}, timeout=60)
+        except requests.RequestException:
+            problems.append(f"Copyright match on '{headline_of(it)[:50]}' ({who} footage), and the Reel couldn't be "
+                            "deleted: delete it in Meta Business Suite before it goes live.")
+            continue
+        it["scheduleAt"] = it.get("scheduledFor")
+        it["status"], it["video"], it["format"] = "pending", None, None
+        it.pop("postId", None)
+        repost = True
+        try:
+            import news_footage
+            for cid, ch in news_footage.channels().items():
+                if ch.get("credit") in names:
+                    news_footage.block_channel(cid, f"copyright match on reel {vid} ({label})")
+        except Exception:
+            pass
+        problems.append(f"Facebook's copyright scan matched the {who} footage in '{headline_of(it)[:50]}': the Reel was "
+                        "pulled before going live and the card image goes out at the same time. That footage won't be used again.")
+    if repost:
+        with open(p, "w", encoding="utf-8", newline="\n") as h:
+            json.dump(queue, h, indent=2, ensure_ascii=False)
+        run([PY, os.path.join(ROOT, "scripts", "publish.py"), "--date", label, "--all"], timeout=600)
+    elif done:
+        notes.append(f"Facebook's copyright scan passed {len([d for d in done.values() if not d.get('matches_found')])} "
+                     "Reel(s) with licensed news footage.")
 
 
 # Two anchors, like a TV newsroom: a male and a female Groq (Orpheus) voice take turns. secrets.json
@@ -659,6 +783,11 @@ def main():
             notes.append("Cards/videos were already rendered.")
         elif cards:
             assign_voices(label, a.slot, notes)   # male and female anchors take turns
+            try:   # real footage of the stories, where a newsroom licenses it for reuse (3News, CC BY)
+                import news_footage
+                notes.extend(news_footage.add_to_cards(label, log=log))
+            except Exception as e:
+                log(f"news footage: skipped ({e})")
             code, out = render(label)
             saved = len(re.findall(r"  saved \S+\.(?:png|mp4|webm) ", out))
             notes.append(f"Rendered {saved} file(s)")
@@ -681,12 +810,17 @@ def main():
             except Exception as e:
                 problems.append(f"Supervisor crashed ({e}) — the posts were NOT checked; look at them before they go live.")
                 log(traceback.format_exc())
+            add_footage_credits(label, notes)   # again: a repaired video may show less footage now
         if queue_items(label) and not a.no_publish:
             code, out = run([PY, os.path.join(ROOT, "scripts", "publish.py"), "--date", label, "--all",
                              "--at", POST_TIMES[a.slot], "--min-lead", "90m", "--stagger", "45m"], timeout=1200)
             if "FAILED" in out or code != 0:
                 problems.append("Some posts failed to schedule: " + " ".join(
                     l for l in out.splitlines() if "FAILED" in l)[:300])
+            try:
+                copyright_watch(label, notes, problems)
+            except Exception as e:
+                problems.append(f"Copyright check of the news footage failed ({e}): look at the Reels in Meta Business Suite.")
         items = queue_items(label)
 
     dd = None

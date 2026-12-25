@@ -24,7 +24,7 @@ type Ctx = CanvasRenderingContext2D & { letterSpacing?: string };
 
 export type SceneKind = 'hero' | 'beat-photo' | 'beat-brand' | 'beat-clip' | 'cta';
 /** Real news footage for a beat (see newsClips.ts): played inside the beat's media frame. */
-export type BeatClip = { video: HTMLVideoElement; label: string; start: number; credit?: string }; // label: logs only, never drawn
+export type BeatClip = { video: HTMLVideoElement; label: string; start: number; credit?: string; source?: 'news' }; // label: logs only, never drawn; source 'news' = licensed newsroom footage (scripts/news_footage.py)
 export type BeatMedia = HTMLImageElement | BeatClip | null;
 export type Rect = { x: number; y: number; w: number; h: number };
 /** A region of a scene's text layer that animates in on its own (staggered entrance). */

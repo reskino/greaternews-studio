@@ -383,29 +383,162 @@ building, a festival bonfire, a car wash for a fire hose, a person posing, anyth
 foreign (a US/European police car, an American flag, snow) for an African story, anything happy or
 playful for a tragedy, and anything that names or shows ANOTHER country than the story's (a Russian or
 US passport, a foreign flag, uniform, police car, banknote or street sign). -1 is always better than a
-misleading clip. Reply as JSON."""
+misleading clip. Photos are judged the same way, from their captions. Reply as JSON."""
 STOCK_JUDGE_SCHEMA = {"type": "object", "additionalProperties": False,
                       "properties": {"pick": {"type": "integer"}, "why": {"type": "string"}},
                       "required": ["pick", "why"]}
 
 
-def judge_stock(query, line, candidates):
-    """Index of the candidate clip that literally shows `query` (over `line`), or -1 for none."""
+def judge_stock(query, line, candidates, what="Clips"):
+    """Index of the candidate clip (or photo: what="Photos", described by "desc") that literally shows
+    `query` (over `line`), or -1 for none."""
     if not candidates:
         return -1
-    listing = "\n".join(f"{i}. {c['slug'].rsplit('-', 1)[0].replace('-', ' ')}" for i, c in enumerate(candidates))
-    user = f"Slide should show: {query}\nNarrator's line: {line or '(not given)'}\n\nClips:\n{listing}"
+    listing = "\n".join(f"{i}. {c.get('desc') or c['slug'].rsplit('-', 1)[0].replace('-', ' ')}"
+                        for i, c in enumerate(candidates))
+    user = f"Slide should show: {query}\nNarrator's line: {line or '(not given)'}\n\n{what}:\n{listing}"
     try:
         data = claude_json(STOCK_JUDGE_SYSTEM, user, STOCK_JUDGE_SCHEMA, max_tokens=300, effort="low", timeout=30)
     except ClaudeUnavailable:
         try:
             data = groq_json(STOCK_JUDGE_SYSTEM, user, STOCK_JUDGE_SCHEMA, max_tokens=300, patience=60)
         except GroqUnavailable:
-            return -1
+            return None   # no model answered: not a verdict, so nothing is remembered
     pick = data.get("pick", -1)
     print(f"stock judge {query!r}: {pick} ({data.get('why', '')[:120]})", file=sys.stderr)
     return pick if isinstance(pick, int) and 0 <= pick < len(candidates) else -1
 
+
+
+STOCK_LOOK_SYSTEM = """You check one stock picture for one slide of a short news video before it is used.
+You get the story's headline, what the slide should show, the narrator's line, and the picture (a photo,
+or two frames of a video clip). Say ok only when the picture LITERALLY shows the slide's subject and
+nothing in it misleads. Refuse anything from another country than the story's: banknotes or coins of
+another currency (US dollars for a Ghana cedi story), a foreign flag, uniform, police car, number plate,
+street sign or writing. Refuse a picture whose main subject is an identifiable stranger (a clear face in
+focus): viewers take them for the people in the story, and the editor rejects stock photos of random
+members of the public. People far away, from behind, blurred, in a crowd, or only hands at work are fine.
+Also refuse logos, watermarks or text overlays, anything happy or playful for a tragedy, and anything
+gory. A wrong picture is worse than none. Reply as JSON."""
+STOCK_LOOK_SCHEMA = {"type": "object", "additionalProperties": False,
+                     "properties": {"ok": {"type": "boolean"}, "why": {"type": "string"}},
+                     "required": ["ok", "why"]}
+
+
+NAMED_LOOK_SYSTEM = """You check one picture for one slide of a short news video before it is used. It
+comes from a free library (Wikimedia Commons, Wikipedia, Openverse) for a NAMED subject: a person, place,
+building or organisation in the story. You get the story's headline, the subject searched for, the
+narrator's line, and the picture (a photo, or a video's poster frame). Say ok when it shows that subject
+and suits what the line says. Refuse when it shows something else (another person, place or building, an
+aerial view where the line needs the building), a map, chart, emblem, logo, document scan, screenshot or
+text graphic, an old painting or drawing for a current event, or something that contradicts the line
+(destruction or war damage for a line about a truce, a celebration for a tragedy). A wrong picture is
+worse than none. Reply as JSON."""
+
+
+def stock_looks_right(images, query, line, story="", named=False):
+    """Look at a chosen stock picture before it goes on a slide (JPEG bytes: one photo, or two frames of
+    a clip). The captions the judge reads don't say which country's banknotes a photo shows: a US-dollar
+    photo was picked for a cedi bail (Dec 24). (ok, why); ok when no vision model answers (the editor
+    still looks at the finished video)."""
+    import base64
+    content = [{"type": "text", "text": f"Story: {story or '(not given)'}\nSlide should show: {query}\n"
+                                        f"Narrator's line: {line or '(not given)'}"}]
+    for data in images:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": base64.b64encode(data).decode()}})
+    system = NAMED_LOOK_SYSTEM if named else STOCK_LOOK_SYSTEM
+    try:
+        data = claude_json(system, content, STOCK_LOOK_SCHEMA, max_tokens=300, effort="low", timeout=60)
+    except ClaudeUnavailable:
+        try:
+            data = groq_json(system, content, STOCK_LOOK_SCHEMA, vision=True, max_tokens=300, patience=90)
+        except GroqUnavailable as e:
+            print(f"stock look {query!r}: no vision model ({str(e)[:60]}), accepted", file=sys.stderr)
+            return True, "not checked"
+    ok, why = bool(data.get("ok")), str(data.get("why") or "")[:160]
+    print(f"stock look {query!r}: {'ok' if ok else 'REFUSED'} ({why})", file=sys.stderr)
+    return ok, why
+
+
+
+
+def _look_sources(url, width=960):
+    """What to download for a look at a Commons file: SVGs (flags, maps, emblems - a Donetsk Oblast flag
+    passed unchecked on Dec 24 because the image library can't read SVG) as a 960 px PNG rendering, big
+    photos as a 960 px thumbnail first (originals run to 10+ MB; Wikimedia serves only standard widths
+    such as 500, 960 and 1280 - 800 is refused), then the file itself."""
+    plain = url.split("?", 1)[0]
+    m = re.match(r"(https://upload\.wikimedia\.org/wikipedia/commons)/([0-9a-f]/[0-9a-f]{2})/([^/]+)$", plain)
+    if not m:
+        return [url]
+    base, path, name = m.groups()
+    if name.lower().endswith(".svg"):
+        return [f"{base}/thumb/{path}/{name}/{width}px-{name}.png"]
+    return [f"{base}/thumb/{path}/{name}/{width}px-{name}", plain]
+
+def look_named(url, query, line, story=""):
+    """Look at a named subject's photo (or a clip's poster frame) from Commons / Wikipedia / Openverse
+    before it goes on a slide: the right subject can still be the wrong picture for the line (a Kyiv
+    destruction clip on a slide about a holiday truce, Dec 24 test). Cached per picture and slide."""
+    from PIL import Image
+    index_path = os.path.join(STOCK_DIR, "index.json")
+    try:
+        index = json.load(open(index_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    key = hashlib_name(f"{url}|{line.strip()}")
+    known = (index.get("_looks") or {}).get(key)
+    if known is not None:
+        return bool(known)
+    contact = (load_secrets_dict().get("wikimedia") or {}).get("contact") or ""
+    img = None
+    for src in _look_sources(url):
+        try:
+            r = requests.get(src, timeout=40, headers={"User-Agent": f"GreaterNewsBot/1.0 ({contact})"})
+            r.raise_for_status()
+            img = Image.open(io.BytesIO(r.content))
+            img.load()
+            break
+        except Exception as e:
+            print(f"look: could not load {src[:90]} ({str(e)[:60]})", file=sys.stderr)
+    if img is None:
+        print(f"look: {url[:80]} accepted unchecked", file=sys.stderr)
+        return True
+    ok, why = stock_looks_right([_jpeg(img)], query, line, story, named=True)
+    if why != "not checked":
+        try:
+            index = json.load(open(index_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            index = {}
+        index.setdefault("_looks", {})[key] = ok
+        json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+    return ok
+
+def _jpeg(img, width=768):
+    """A small JPEG of a PIL image, for the look check."""
+    img = img.convert("RGB")
+    if img.width > width:
+        img = img.resize((width, round(img.height * width / img.width)))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=80)
+    return buf.getvalue()
+
+
+def _clip_frames(path):
+    """Two frames of a clip (at 2 s and 9 s, or its middle), as JPEG bytes, for the look check."""
+    import subprocess
+    out = []
+    for at in ("2", "9"):
+        try:
+            data = subprocess.run(["ffmpeg", "-loglevel", "error", "-ss", at, "-i", path, "-frames:v", "1",
+                                   "-vf", "scale=512:-2", "-f", "image2", "-c:v", "mjpeg", "-"],
+                                  capture_output=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            data = b""
+        if len(data) > 2000:
+            out.append(data)
+    return out
 
 def _pexels_id(slug):
     tail = slug.rsplit("-", 1)[-1]
@@ -492,7 +625,7 @@ def own_clip(query, line="", exclude=()):
     return served, clip_id
 
 
-def stock_clip(query, line="", exclude=()):
+def stock_clip(query, line="", exclude=(), story=""):
     """A Pexels stock-video clip for a generic b-roll subject ("fire engine spraying water"), downloaded
     once into content/.cache/stock and served from this helper (the Pexels key stays on this PC).
     A model judges Pexels' clip descriptions against the slide and refuses loose matches. `exclude`:
@@ -506,15 +639,33 @@ def stock_clip(query, line="", exclude=()):
         index = {}
     key = hashlib_name(f"{query.lower().strip()}|{line.strip()}")
     known = index.get(key)
+    refused = index.setdefault("_refused", {})   # clip ids a look found wrong, per slide (query + line)
     if known and known not in exclude and os.path.exists(os.path.join(STOCK_DIR, f"px{known}-s15.mp4")):
-        return f"px{known}-s15.mp4", known
+        looked = set(index.get("_looked") or [])
+        if known in looked:
+            return f"px{known}-s15.mp4", known
+        ok, _why = stock_looks_right(_clip_frames(os.path.join(STOCK_DIR, f"px{known}-s15.mp4")), query, line, story)
+        if ok:
+            index["_looked"] = sorted(looked | {known})
+            json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+            return f"px{known}-s15.mp4", known
+        refused[key] = sorted(set(refused.get(key, [])) | {known})
+        index.pop(key, None)
+        json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+    nothing = index.setdefault("_none", {})   # slides (query + line) where no clip fitted: a re-render says the same
+    if nothing.get(key):
+        return None
     import deep_dive_build   # its pexels_candidates() lists Pexels' clips with their descriptions
     dark = set(index.get("_dark") or [])   # clips found too murky to use (deep_dive_build.DARK_REFUSE)
-    candidates = [c for c in deep_dive_build.pexels_candidates(query)
-                  if _pexels_id(c["slug"]) not in exclude and _pexels_id(c["slug"]) not in dark]
-    for _attempt in range(3):
+    skip = set(exclude) | dark | set(refused.get(key, []))
+    candidates = [c for c in deep_dive_build.pexels_candidates(query) if _pexels_id(c["slug"]) not in skip]
+    for _attempt in range(4):
         pick = judge_stock(query, line, candidates)
+        if pick is None:
+            return None
         if pick < 0:
+            nothing[key] = True
+            json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
             return None
         clip_id = _pexels_id(candidates[pick]["slug"])
         name = f"px{clip_id}-s15.mp4"
@@ -553,10 +704,205 @@ def stock_clip(query, line="", exclude=()):
                 for f in (raw, tmp):
                     if os.path.exists(f):
                         os.remove(f)
+        ok, _why = stock_looks_right(_clip_frames(path), query, line, story)
+        if not ok:
+            refused[key] = sorted(set(refused.get(key, [])) | {clip_id})
+            json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+            candidates.pop(pick)
+            continue
         index[key] = clip_id
+        index["_looked"] = sorted(set(index.get("_looked") or []) | {clip_id})
         json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
         return name, clip_id
+    nothing[key] = True   # every pick was refused on a look
+    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
     return None
+
+
+def pexels_photo_candidates(query, per_page=20):
+    """Pexels photos for a generic subject, in Pexels' rank order: [{"id", "desc", "link"}], where desc is
+    the photo's caption and link a ~1900 px landscape file. American-football photos are refused unless
+    asked for (same rule as the clips)."""
+    import deep_dive_build
+    r = requests.get("https://api.pexels.com/v1/search", headers={"Authorization": load_secrets_dict()["pexels"]["api_key"]},
+                     params={"query": deep_dive_build._broll_search_query(query), "per_page": per_page,
+                             "orientation": "landscape"}, timeout=30)
+    refuse = deep_dive_build._NOT_OUR_FOOTBALL - set(re.findall(r"[a-z]+", query.lower()))
+    out = []
+    for p in r.json().get("photos", []):
+        desc = re.sub(r"\s+", " ", str(p.get("alt") or "")).strip()
+        link = (p.get("src") or {}).get("large2x") or (p.get("src") or {}).get("large")
+        if not desc or not link or refuse & set(re.findall(r"[a-z]+", desc.lower())):
+            continue
+        out.append({"id": str(p.get("id")), "desc": desc[:160], "link": link})
+    return out
+
+
+def stock_photo(query, line="", exclude=(), story=""):
+    """A Pexels stock PHOTO for a generic subject, for a slide where no clip or licensed photo fits (owner,
+    Dec 24: "every card should at least have a good corresponding image or footage"). Judged from the
+    photos' captions like the clips, downloaded once into content/.cache/stock as pxp<ID>.jpg (at most
+    1600 px wide, murky photos refused) and served by this helper. `exclude`: Pexels photo ids already on
+    screen or rejected. Returns (file name, id) or None."""
+    from PIL import Image, ImageStat
+    os.makedirs(STOCK_DIR, exist_ok=True)
+    index_path = os.path.join(STOCK_DIR, "index.json")
+    try:
+        index = json.load(open(index_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    key = "photo|" + hashlib_name(f"{query.lower().strip()}|{line.strip()}")
+    known = index.get(key)
+    if known and known not in exclude and os.path.exists(os.path.join(STOCK_DIR, f"pxp{known}.jpg")):
+        return f"pxp{known}.jpg", known   # only ever cached after its look passed
+    refused = index.setdefault("_refused", {})
+    nothing = index.setdefault("_none", {})
+    if nothing.get(key):
+        return None
+    dark = set(index.get("_dark_photos") or [])
+    skip = set(exclude) | dark | set(refused.get(key, []))
+    candidates = [c for c in pexels_photo_candidates(query) if c["id"] not in skip]
+    for _attempt in range(4):
+        pick = judge_stock(query, line, candidates, what="Photos")
+        if pick is None:
+            return None
+        if pick < 0:
+            nothing[key] = True
+            json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+            return None
+        chosen = candidates[pick]
+        name = f"pxp{chosen['id']}.jpg"
+        path = os.path.join(STOCK_DIR, name)
+        if not (os.path.exists(path) and os.path.getsize(path) > 20_000):
+            try:
+                img = Image.open(io.BytesIO(requests.get(chosen["link"], timeout=60).content)).convert("RGB")
+                luma = ImageStat.Stat(img.convert("L")).mean[0]
+                if luma < 42:   # deep_dive_build.DARK_REFUSE: murky on a phone
+                    print(f"  stock photo {chosen['id']} too dark ({luma:.0f}/255), asking for another", file=sys.stderr)
+                    dark.add(chosen["id"])
+                    index["_dark_photos"] = sorted(dark)
+                    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+                    candidates.pop(pick)
+                    continue
+                ok, _why = stock_looks_right([_jpeg(img)], query, line, story)
+                if not ok:
+                    refused[key] = sorted(set(refused.get(key, [])) | {chosen["id"]})
+                    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+                    candidates.pop(pick)
+                    continue
+                if img.width > 1600:
+                    img = img.resize((1600, round(img.height * 1600 / img.width)), Image.LANCZOS)
+                img.save(path + ".part", "JPEG", quality=86)
+                os.replace(path + ".part", path)
+            except (OSError, ValueError, requests.RequestException) as e:
+                print(f"stock photo failed for {query!r}: {e}", file=sys.stderr)
+                return None
+        else:
+            ok, _why = stock_looks_right([_jpeg(Image.open(path))], query, line, story)
+            if not ok:
+                refused[key] = sorted(set(refused.get(key, [])) | {chosen["id"]})
+                json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+                candidates.pop(pick)
+                continue
+        index[key] = chosen["id"]
+        json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+        return name, chosen["id"]
+    nothing[key] = True
+    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+    return None
+
+
+SLIDE_PICS_SYSTEM = """You choose the picture for ONE slide of a short news video (GreaterNews: Ghana,
+Africa and the world). You get the story's headline, the slide's caption and narrator line, and the
+subjects already tried, rejected (with the editor's reason when given) or shown on the video's other
+slides: pick something visibly DIFFERENT from all of them, so the slides don't repeat one idea. Give:
+- photo: up to 2 subjects for a FREE-LICENCE photo search (Wikimedia Commons, Wikipedia, Openverse): a
+  specific named person, building, institution, place or landmark in THIS story, made unambiguous
+  ('High Court of Ghana Accra', 'Ghana Cocoa Board headquarters Accra', 'Volodymyr Zelensky'). Never
+  victims, relatives or private individuals. [] when nothing named fits.
+- broll: 3 generic subjects for STOCK video and photo libraries (2-4 plain English words, main subject
+  first) that literally show what the line is about: 'judge gavel courtroom', 'cocoa beans drying',
+  'road construction asphalt', 'hospital corridor', 'oil tanker sea'. Nothing a viewer would take for
+  the story's own people or place, no identifiable faces or single person as the subject ('market stalls
+  with produce', not 'market stall vendor'), and no subject that carries a nationality
+  (banknotes, coins, flags, passports, uniforms, police cars, number plates, street signs) unless it is
+  the story's own country and named ('Ghana cedi banknotes'). For deaths, violence or disasters only calm,
+  neutral subjects (candles, flowers, a hospital exterior, an empty road), never the event itself.
+Name a person ONLY exactly as the story or its list of named subjects names them: never add, guess or
+expand a first name (a wrong name finds a photo of the wrong person). Never repeat a subject already
+tried. Also give best: all your subjects in ONE list, best fit for this line FIRST, each with kind
+"photo" or "broll" - a named photo comes first only when the line is about that person or place itself
+(for "a US-led mission is monitoring the truce", monitoring screens fit better than the Kremlin). Reply
+as JSON."""
+SLIDE_PICS_SCHEMA = {"type": "object", "additionalProperties": False,
+                     "properties": {"photo": {"type": "array", "items": {"type": "string"}},
+                                    "broll": {"type": "array", "items": {"type": "string"}},
+                                    "best": {"type": "array", "items": {
+                                        "type": "object", "additionalProperties": False,
+                                        "properties": {"kind": {"type": "string", "enum": ["photo", "broll"]},
+                                                       "subject": {"type": "string"}},
+                                        "required": ["kind", "subject"]}}},
+                     "required": ["photo", "broll", "best"]}
+
+
+def suggest_slide_pictures(story, line, avoid=(), why="", names=()):
+    """Fresh picture subjects for one video slide: {"photo": [named subjects], "broll": [generic subjects]}.
+    Used by the renderer for a slide nothing else filled, and by the supervisor for a slide whose picture
+    the editor rejected (`why`). Claude first, then Groq; cached per slide so a re-render asks once."""
+    avoid = [a.strip() for a in avoid if a and a.strip()]
+    index_path = os.path.join(STOCK_DIR, "index.json")
+    try:
+        index = json.load(open(index_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    names = [n.strip() for n in names if n and n.strip()]
+    key = hashlib_name(f"{story}|{line}|{'|'.join(sorted(a.lower() for a in avoid))}|{why}|{'|'.join(names)}")
+    cached = (index.get("_subjects") or {}).get(key)
+    if cached:
+        return cached
+    user = (f"Story: {story or '(not given)'}\nSlide: {line or '(not given)'}\n"
+            f"Named subjects in this story: {'; '.join(names) or '(only those in the story)'}\n"
+            f"Already tried, rejected or on other slides: {'; '.join(avoid) or 'nothing yet'}"
+            + (f"\nEditor's reason: {why}" if why else ""))
+    try:
+        data = claude_json(SLIDE_PICS_SYSTEM, user, SLIDE_PICS_SCHEMA, max_tokens=600, effort="low", timeout=60)
+    except ClaudeUnavailable:
+        try:
+            data = groq_json(SLIDE_PICS_SYSTEM, user, SLIDE_PICS_SCHEMA, max_tokens=600, patience=90)
+        except GroqUnavailable:
+            return {"photo": [], "broll": []}
+    seen = {a.lower() for a in avoid}
+    out = {}
+    for k, limit in (("photo", 2), ("broll", 3)):
+        picks = []
+        for x in data.get(k) or []:
+            x = re.sub(r"\s+", " ", str(x)).strip()[:80]
+            if x and x.lower() not in seen:
+                seen.add(x.lower())
+                picks.append(x)
+        out[k] = picks[:limit]
+    # The ranked list, kept to the subjects above (in the model's order of fit), then any it left out.
+    allowed = {("photo", x.lower()) for x in out["photo"]} | {("broll", x.lower()) for x in out["broll"]}
+    best, placed = [], set()
+    for b in data.get("best") or []:
+        if not isinstance(b, dict):
+            continue
+        k, x = b.get("kind"), re.sub(r"\s+", " ", str(b.get("subject") or "")).strip()[:80]
+        if (k, x.lower()) in allowed and (k, x.lower()) not in placed:
+            placed.add((k, x.lower()))
+            best.append({"kind": k, "subject": x})
+    for k in ("photo", "broll"):
+        best += [{"kind": k, "subject": x} for x in out[k] if (k, x.lower()) not in placed]
+    out["best"] = best
+    print(f"slide subjects for {line[:50]!r}: {out}", file=sys.stderr)
+    try:
+        index = json.load(open(index_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    index.setdefault("_subjects", {})[key] = out
+    os.makedirs(STOCK_DIR, exist_ok=True)
+    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+    return out
 
 def voice_word_starts(audio, content_type, text):
     """When each word of `text` starts in the voiced audio (seconds), via speech-to-text, so the
@@ -717,7 +1063,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "missing q"})
                 return
             try:
-                found = stock_clip(query, line, exclude)
+                story = (params.get("story", [""])[0]).strip()[:200]
+                found = stock_clip(query, line, exclude, story)
             except Exception as error:
                 print(f"  stock clip failed for '{query}': {str(error)[:80]}", flush=True)
                 found = None
@@ -728,6 +1075,57 @@ class Handler(BaseHTTPRequestHandler):
             print(f"  stock clip for '{query}': {name}", flush=True)
             self._send(200, {"url": f"http://127.0.0.1:{PORT}/stockfile/{name}", "id": clip_id,
                              "label": "Pexels stock"})   # not shown on the video; Pexels needs no credit
+            return
+
+        if parsed.path == "/stockphoto":   # a generic stock photo for a slide nothing else fits
+            params = urllib.parse.parse_qs(parsed.query)
+            query = (params.get("q", [""])[0]).strip()[:80]
+            line = (params.get("line", [""])[0]).strip()[:400]
+            exclude = {x for x in (params.get("exclude", [""])[0]).split(",") if x}
+            if not query:
+                self._send(400, {"error": "missing q"})
+                return
+            try:
+                story = (params.get("story", [""])[0]).strip()[:200]
+                found = stock_photo(query, line, exclude, story)
+            except Exception as error:
+                print(f"  stock photo failed for '{query}': {str(error)[:80]}", flush=True)
+                found = None
+            if not found:
+                self._send(404, {"error": "no matching photo"})
+                return
+            name, photo_id = found
+            print(f"  stock photo for '{query}': {name}", flush=True)
+            self._send(200, {"url": f"http://127.0.0.1:{PORT}/stockfile/{name}", "id": photo_id,
+                             "label": "Pexels"})   # Pexels needs no credit
+            return
+
+        if parsed.path == "/slidesubjects":   # new picture subjects for a slide nothing else filled
+            params = urllib.parse.parse_qs(parsed.query)
+            story = (params.get("story", [""])[0]).strip()[:200]
+            line = (params.get("line", [""])[0]).strip()[:400]
+            avoid = [x for x in (params.get("avoid", [""])[0]).split("|") if x.strip()][:12]
+            names = [x for x in (params.get("names", [""])[0]).split("|") if x.strip()][:8]
+            try:
+                self._send(200, suggest_slide_pictures(story, line, avoid, names=names))
+            except Exception as error:
+                print(f"  slide subjects failed: {str(error)[:80]}", flush=True)
+                self._send(200, {"photo": [], "broll": []})
+            return
+
+        if parsed.path == "/looknamed":   # a model looks at a named subject's photo before it goes on a slide
+            params = urllib.parse.parse_qs(parsed.query)
+            url = (params.get("url", [""])[0]).strip()
+            if not url.startswith("http"):
+                self._send(400, {"error": "missing url"})
+                return
+            try:
+                ok = look_named(url, (params.get("q", [""])[0])[:120], (params.get("line", [""])[0])[:400],
+                                (params.get("story", [""])[0])[:200])
+            except Exception as error:
+                print(f"  look failed: {str(error)[:80]}", flush=True)
+                ok = True
+            self._send(200, {"ok": ok})
             return
 
         if parsed.path == "/ownclip":   # the owner's own footage (footage/), tried before anything else
@@ -752,7 +1150,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/stockfile/"):   # with byte ranges, so the video element can seek
             name = os.path.basename(urllib.parse.unquote(parsed.path[len("/stockfile/"):]))
             fpath = os.path.join(STOCK_DIR, name)
-            if not name.endswith(".mp4") or not os.path.isfile(fpath):
+            if not name.endswith((".mp4", ".jpg")) or not os.path.isfile(fpath):
                 self._send(404, {"error": "not found"})
                 return
             size = os.path.getsize(fpath)
@@ -770,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(206 if m else 200)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Type", "image/jpeg" if name.endswith(".jpg") else "video/mp4")
             self.send_header("Content-Length", str(len(body)))
             if m:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")

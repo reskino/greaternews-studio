@@ -844,7 +844,8 @@ def find_clip(vis, path, used):
         if os.path.exists(p):
             credit = (vis.get("credit") or "").strip()
             return {"path": p, "start": vis.get("start"), "label": f"VIDEO: {credit}" if credit else "",
-                    "credit": {"by": credit, "title": os.path.basename(p), "license": "", "url": ""} if credit else None}
+                    "credit": {"by": credit, "title": os.path.basename(p), "license": vis.get("license") or "",
+                               "url": vis.get("url") or ""} if credit else None}
         print(f"    (clip file not found: {own})")
 
     q = vis["query"]
@@ -1167,6 +1168,18 @@ def build(spec):
         chapters[-1]["say"] = chapters[-1]["say"].rstrip().rstrip(".") + ". " + sign_off
 
     voiced, spec["voice_used"] = voice_chapters(chapters, work, voice, groq_voice)
+    # Real footage of the story from newsrooms that license it for reuse (news_footage.py: Creative
+    # Commons newsroom videos such as 3News's): chapters it fits show it ahead of Commons clips, stock and
+    # stills, credited in the post like any clip.
+    try:
+        import news_footage
+        for i, f in news_footage.footage_for_deep_dive(spec, log=print).items():
+            if i < len(chapters) and not chapters[i]["visual"].get("file"):
+                chapters[i]["visual"] = {**chapters[i]["visual"], "type": "clip", "file": f["path"], "start": 0,
+                                         "credit": f["by"], "license": f["license"], "url": f["url"]}
+                print(f"  chapter {i + 1}: real footage from {f['by']} ({f['shows']})")
+    except Exception as e:
+        print(f"  (news footage skipped: {str(e)[:80]})")
     for i, ch in enumerate(chapters):
         mp3, words = voiced[i]
         write_ass(digitize_words(words), os.path.join(work, f"cap{i:02d}.ass"), cap_style)

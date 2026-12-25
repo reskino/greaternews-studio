@@ -26,6 +26,7 @@ export type LoadedClip = {
   start: number;
   title: string;
   credit: string;
+  poster?: string; // a still of the clip (Commons thumbnail), for a look before it goes on a slide
 };
 
 type VideoInfo = {
@@ -197,7 +198,7 @@ export async function findBestClip(query: string, opts: { since?: number; strict
     opts.used?.add(clip.title);
     const length = Number.isFinite(video.duration) ? video.duration : clip.durationS;
     const start = length > 8 ? Math.min(Math.max(2, length * 0.12), length - 6) : 0; // skip opening slates
-    return { video, label: clipLabel(clip), start, title: clip.title, credit: `${clip.by} · ${clip.license} · ${clip.sourcePage}` };
+    return { video, label: clipLabel(clip), start, title: clip.title, credit: `${clip.by} · ${clip.license} · ${clip.sourcePage}`, poster: clip.poster };
   } catch {
     return null;
   }

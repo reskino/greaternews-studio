@@ -132,6 +132,9 @@ describe('cleanAuthor', () => {
 
   it('keeps real names and shortens long ones', () => {
     expect(cleanAuthor('Amuzujoe')).toBe('Amuzujoe');
+    expect(cleanAuthor('http://www.president.gov.ua/')).toBe('president.gov.ua');
+    expect(cleanAuthor('https://kremlin.ru/events/president/news/123')).toBe('kremlin.ru');
+    expect(cleanAuthor('J.R. Smith')).toBe('J.R. Smith');
     expect(cleanAuthor('A very long photographer credit line here')).toBe('A very long photographe…');
   });
 });

@@ -57,7 +57,7 @@ if hasattr(sys.stdout, "reconfigure"):
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 RECEIVER_PORT = 5198
 APP_PORT = 4179
-TIMEOUT_SECONDS = 1500  # photo fetching + multiple videos can push past 10 minutes
+TIMEOUT_SECONDS = 2400  # photo fetching, a picture search for every slide (looked at by a model) and 3 videos
 
 _args = [a for a in sys.argv[1:] if not a.startswith("--")]
 run_date = _args[0] if _args else date.today().isoformat()

@@ -1,0 +1,18 @@
+{
+  "_about": "YouTube channels whose Creative Commons (CC BY) videos news_footage.py may use: real newsrooms and official channels that publish their OWN footage. Every video's licence is still checked on its own page; a channel being here only says its footage is original, not re-uploaded. Add a channel by its channel id (yt-dlp --print channel_id <video url>).",
+  "UCnUrE2E-r4TigG5suCTzmGA": {
+    "name": "3News",
+    "credit": "3News",
+    "note": "Media General's news channel (TV3). Uploads marked CC BY, checked 2026-12-24. JoyNews, Citi, GBC, UTV, TV3 Ghana and Adom TV were standard licence that day: never usable."
+  },
+  "UCaMRPK4ZFT09QUytlk4ryKA": {
+    "name": "Christian Media Center - English",
+    "credit": "Christian Media Center",
+    "note": "The Custody of the Holy Land's media centre in Jerusalem (Bethlehem, Holy Land church news). CC BY uploads seen 2026-12-24."
+  },
+  "UC1NF71EwP41VdjAU1iXdLkw": {
+    "name": "Narendra Modi",
+    "credit": "Narendra Modi (official channel)",
+    "note": "India's Prime Minister's official channel. CC BY, checked 2026-12-24."
+  }
+}

@@ -710,7 +710,7 @@ export async function loadImageWithProxyFallback(url: string) {
 // attribution line that must appear on the card.
 // Freely-licensed tier (Wikipedia lead image, Commons, Openverse). Safe to reuse, credit stamped.
 // A short, clean author for the credit line. Commons sometimes repeats the field ("Unknown authorUnknown
-// author") or has no real name; those are credited to Wikimedia Commons.
+// author") or has no real name; those are credited to Wikimedia Commons. A web address becomes its site name.
 export function cleanAuthor(raw: string): string {
   let author = (raw ?? '').replace(/\s+/g, ' ').trim();
   const half = author.length / 2;
@@ -718,6 +718,9 @@ export function cleanAuthor(raw: string): string {
     author = author.slice(0, half).trim();
   }
   if (!author || /unknown/i.test(author)) return 'Wikimedia Commons';
+  // Some Commons authors are a web address ("http://www.president.gov.ua/", Dec 2026): show the site.
+  const site = author.match(/^(?:https?:\/\/|www\.)(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/?#]\S*)?$/i);
+  if (site) author = site[1].toLowerCase();
   return author.length > 24 ? `${author.slice(0, 23)}…` : author;
 }
 
