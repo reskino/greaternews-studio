@@ -3,7 +3,7 @@ import { drawCard, formatSizes } from './cardEngine';
 import { PROXY, proxyFetch } from './proxy';
 import { speakable } from './speakable';
 import { leadingSilence, pauseStarts, tokenMap } from './voiceTiming';
-import { buildScenes, captionAlpha, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle, estimatedStarts, openerCut, openerView, shareOpenerClip } from './videoScenes';
+import { buildScenes, captionAlpha, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle, estimatedStarts, openerCut, openerView, shareOpenerClip, wordsAlpha } from './videoScenes';
 import type { BeatClip, BeatMedia, VideoScene } from './videoScenes';
 import { scheduleBed } from './videoAudio';
 import type { VideoSound } from './videoAudio';
@@ -295,6 +295,12 @@ function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number
     ctx.drawImage(scene.bitmap, offsetX, 0, width, height);
   } else if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
   else drawScene(ctx, scene.bitmap, width, height, localMs / scene.durationMs, zoom, offsetX);
+  if (scene.words) {
+    ctx.save();
+    ctx.globalAlpha *= wordsAlpha(localMs);
+    drawScene(ctx, scene.words, width, height, localMs / scene.durationMs, zoom, offsetX);
+    ctx.restore();
+  }
 }
 
 // Clip frames advance at 15fps (each needs a seek) — smooth enough for footage, half the seeks.

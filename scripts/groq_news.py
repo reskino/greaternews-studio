@@ -662,7 +662,7 @@ CARD_RULES = """CARD (the "card" object):
 - headline: at most 9 words. subline: one sentence of context under it (headline, update and stat templates - for stat, what the number means; quote: ""). highlight: 2-4 words of the headline to colour; "" for tragedy. attribution / chip / statValue: only for their template, else "".
 - points: 2 or 3 key facts shown on the card under the headline so its lower half isn't empty. Each "[LABEL] short fact": a 1-2 word ALL-CAPS label and at most 7 words, e.g. "[THE FUND] Paid into the Ghana Sports Fund". Never repeat the headline, subline or stat value; [] for tragedy.
 - footer: "Source: Outlet / Outlet". dim: 0.3 to 0.6, higher for somber stories.
-- photoQuery: the safe person, institution or place to show, UNAMBIGUOUS for an image search ("Tamale, Northern Region Ghana", not "Tamale", which finds the food; "Black Queens Ghana women's football team", not "Black Queens"). "" for sensitive stories.
+- photoQuery: the safe person, institution or place to show. A public figure comes first when one speaks, decides or acts: the player who signs (not his new stadium), the minister who announces it, the leader of the government, army or party behind it. A building or skyline only when no public figure plays a part. UNAMBIGUOUS for an image search ("Tamale, Northern Region Ghana", not "Tamale", which finds the food; "Black Queens Ghana women's football team", not "Black Queens"). "" for sensitive stories.
 - photoFallbacks: 2 or 3 more subjects to try in order (other named people, the team, the institution, the venue, the town). Never victims or private individuals; [] for sensitive stories."""
 
 VIDEO_RULES = """You write the script for a GreaterNews short vertical news video, from verified facts only.
@@ -715,7 +715,7 @@ def write_story(story, rank, slot, today, lead, system, log):
         data = groq_json(system, user, WRITE_SCHEMA, max_tokens=2800, temperature=0.4)
         if all(str(data.get(k) or "").strip() for k in ("facebook", "x")) and isinstance(data.get("card"), dict) \
                 and str(data["card"].get("headline") or "").strip():
-            if lead or data["card"].get("template") == "stat":   # the top 3 and stat cards get a video
+            if lead:   # the top 3, the stories that are posted, get a video
                 try:
                     data["card"].update(write_video(story, data["card"], today, log))
                 except GroqUnavailable as e:

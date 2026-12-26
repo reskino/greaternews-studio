@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { closeLine, sceneWeights, spokenWeight, voicePieces } from '../videoExport';
-import { closeQuestion, estimatedStarts, wordAt } from '../videoScenes';
+import { closeQuestion, estimatedStarts, wordAt, wordsAlpha } from '../videoScenes';
 import { leadingSilence, pauseStarts, tokenMap } from '../voiceTiming';
 import { speakable } from '../speakable';
 
@@ -125,5 +125,14 @@ describe('pauseStarts (timing from the audio alone)', () => {
     expect(starts[0]).toBeLessThanOrEqual(250);
     expect(starts[2]).toBeGreaterThanOrEqual(1650);
     expect(starts[2]).toBeLessThanOrEqual(1750);
+  });
+});
+
+describe('wordsAlpha', () => {
+  it('keeps the closing words away until the slide change is over, then shows them quickly', () => {
+    expect(wordsAlpha(0)).toBe(0);
+    expect(wordsAlpha(110)).toBeCloseTo(0.5);
+    expect(wordsAlpha(220)).toBe(1);
+    expect(wordsAlpha(5000)).toBe(1);
   });
 });

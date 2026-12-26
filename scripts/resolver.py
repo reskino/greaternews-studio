@@ -529,13 +529,116 @@ def _look_sources(url, width=960):
         return [f"{base}/thumb/{path}/{name}/{width}px-{name}.png"]
     return [f"{base}/thumb/{path}/{name}/{width}px-{name}", plain]
 
+
+def _look_image(url):
+    """The picture behind `url` for a look, small when the library has a small copy; None when it can't be loaded."""
+    from PIL import Image
+    if "/stockfile/" in url:   # our own copy of a stock photo
+        try:
+            img = Image.open(os.path.join(STOCK_DIR, os.path.basename(urllib.parse.urlparse(url).path)))
+            img.load()
+            return img
+        except OSError:
+            return None
+    contact = (load_secrets_dict().get("wikimedia") or {}).get("contact") or ""
+    for src in _look_sources(url):
+        # Wikimedia asks for a contact. The owner's address is for them only: Openverse photos come from Flickr too.
+        wiki = (urllib.parse.urlparse(src).hostname or "").endswith(".wikimedia.org")
+        try:
+            r = requests.get(src, timeout=40, headers={"User-Agent": f"GreaterNewsBot/1.0 ({contact})" if wiki else "GreaterNewsBot/1.0"})
+            r.raise_for_status()
+            img = Image.open(io.BytesIO(r.content))
+            img.load()
+            return img
+        except Exception as e:
+            print(f"look: could not load {src[:90]} ({str(e)[:60]})", file=sys.stderr)
+    return None
+
+
+def _library_title(title, url):
+    """Wikipedia names the article; the file's own name says more ("WAEC Headquarter, Abuja" for WAEC Ghana)."""
+    if "upload.wikimedia.org" not in url:
+        return title
+    name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+    return f"{title} (file name: {re.sub(r'[.][A-Za-z]{3,4}$', '', name).replace('_', ' ')})"
+
+
+# When a card's own subject gives no clear photo, its other pictures are judged side by side (Dec 26). Taking the first
+# acceptable one put the police crest and a black city at night on two covers; a fixed order was no better: it chose a
+# car park of taxis for a "declaration of war", and a bridge over the map that showed where the shooting was.
+BEST_PHOTO_SYSTEM = """You choose the one main photo of a news card for GreaterNews, a Ghanaian news page. It is also the
+cover that people see while they scroll. You get the headline, the line under it, and numbered pictures from free
+libraries, each with the library's own title, what was searched for, and sometimes a note. Take who or what a picture
+shows from its title, never from a face. Choose the one that tells a scrolling viewer at a glance what this story is
+about. What counts, in this order:
+1. The story: the person, team, event, thing or place the headline is about. A map that shows where it happens, or the
+emblem of the organisation that acts, says more than a view that only comes from the same country (a car park, a bridge,
+a street).
+2. Nothing misleading: not one person alone who is not the one the headline is about (viewers take them for that
+person; an officer or worker in the uniform of the organisation that acts is fine), no other country or team, no
+celebration or laughing face on a story of death or disaster, no painting or old photo for a current event.
+3. The look: bright, clear, one strong subject. Of two that say the same, take the brighter and simpler one.
+Answer with the number of your choice, or 0 when every one of them would mislead or puzzle viewers. Reply as JSON."""
+BEST_PHOTO_SCHEMA = {"type": "object", "properties": {"best": {"type": "integer"}, "why": {"type": "string"}},
+                     "required": ["best", "why"], "additionalProperties": False}
+
+
+def best_photo(story, line, pictures):
+    """Which of these pictures ({url, title, query, note}) makes the best main photo: its place in the list, -1 when none
+    of them does, None without an answer. The choice is kept per story, so that a card that is drawn again keeps its
+    photo while that one is still offered (one the supervisor rejected isn't)."""
+    import base64
+    index_path = os.path.join(STOCK_DIR, "index.json")
+
+    def saved():
+        try:
+            return json.load(open(index_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    key = hashlib_name(f"{story.strip()}|{line.strip()}")
+    urls = [str(p.get("url") or "") for p in pictures]
+    kept = (saved().get("_best") or {}).get(key)
+    if kept in urls:
+        return urls.index(kept)
+    content = [{"type": "text", "text": f"Headline: {story or '(not given)'}\nLine under it: {line or '(none)'}"}]
+    shown = []
+    for place, p in enumerate(pictures):
+        img = _look_image(urls[place])
+        if img is None:
+            continue
+        shown.append(place)
+        note = f"; note: {p['note']}" if p.get("note") else ""
+        content.append({"type": "text", "text": f"Picture {len(shown)}: {_library_title(str(p.get('title') or p.get('query')), urls[place])}"
+                                                f" (searched for: {p.get('query')}{note})"})
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": base64.b64encode(_jpeg(img, 512)).decode()}})
+    if not shown:
+        return None
+    try:
+        data = claude_json(BEST_PHOTO_SYSTEM, content, BEST_PHOTO_SCHEMA, max_tokens=400, effort="low", timeout=90)
+    except ClaudeUnavailable:
+        try:
+            data = groq_json(BEST_PHOTO_SYSTEM, content, BEST_PHOTO_SCHEMA, vision=True, max_tokens=400, patience=90)
+        except GroqUnavailable as e:
+            print(f"best photo: no vision model ({str(e)[:60]})", file=sys.stderr)
+            return None
+    n = data.get("best")
+    place = shown[n - 1] if isinstance(n, int) and 1 <= n <= len(shown) else -1
+    print(f"best photo for {story[:60]!r}: {pictures[place].get('query') if place >= 0 else 'none'} of {len(shown)} "
+          f"({str(data.get('why') or '')[:200]})", file=sys.stderr)
+    if place >= 0:
+        index = saved()
+        index.setdefault("_best", {})[key] = urls[place]
+        json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+    return place
+
+
 def look_named(url, query, line, story="", title=None, strict=True):
     """Look at a named subject's photo (or a clip's poster frame) from Commons / Wikipedia / Openverse
     before it goes on a slide: the right subject can still be the wrong picture for the line (a Kyiv
     destruction clip on a slide about a holiday truce, Dec 24 test). Cached per picture and slide.
     `title` (what the library calls it): asked about as a card's main photo; `strict` when it would take the
     place of the outlet's own, where only a real yes counts."""
-    from PIL import Image
     main = title is not None
     strict = strict and main
     index_path = os.path.join(STOCK_DIR, "index.json")
@@ -547,26 +650,12 @@ def look_named(url, query, line, story="", title=None, strict=True):
     known = (index.get("_looks") or {}).get(key)
     if known is not None:
         return bool(known)
-    contact = (load_secrets_dict().get("wikimedia") or {}).get("contact") or ""
-    img = None
-    for src in _look_sources(url):
-        # Wikimedia asks for a contact. The owner's address is for them only: Openverse photos come from Flickr too.
-        wiki = (urllib.parse.urlparse(src).hostname or "").endswith(".wikimedia.org")
-        try:
-            r = requests.get(src, timeout=40, headers={"User-Agent": f"GreaterNewsBot/1.0 ({contact})" if wiki else "GreaterNewsBot/1.0"})
-            r.raise_for_status()
-            img = Image.open(io.BytesIO(r.content))
-            img.load()
-            break
-        except Exception as e:
-            print(f"look: could not load {src[:90]} ({str(e)[:60]})", file=sys.stderr)
+    img = _look_image(url)
     if img is None:
         print(f"look: {url[:80]} {'not used' if strict else 'accepted'} unchecked", file=sys.stderr)
         return not strict
-    if main and "upload.wikimedia.org" in url:
-        # Wikipedia names the article; the file's own name says more ("WAEC Headquarter, Abuja" for WAEC Ghana).
-        name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
-        title = f"{title} (file name: {re.sub(r'[.][A-Za-z]{3,4}$', '', name).replace('_', ' ')})"
+    if main:
+        title = _library_title(title, url)
     ok, why = stock_looks_right([_jpeg(img)], query, line, story, named=True, title=title, strict=strict)
     if why == "not checked":
         return not strict
@@ -1054,7 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/draft", "/faces"):
+        if parsed.path not in ("/draft", "/faces", "/bestphoto"):
             self._send(404, {"error": "not found"})
             return
         if not self._origin_allowed():
@@ -1067,6 +1156,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as error:
                 print(f"  faces failed: {str(error)[:120]}", flush=True)
                 self._send(200, {"faces": []})
+            return
+        if parsed.path == "/bestphoto":   # which of these pictures is the card's main photo
+            try:
+                ask = json.loads(self.rfile.read(min(length, 60000)).decode("utf-8"))
+                pictures = [p for p in ask.get("pictures") or [] if str(p.get("url") or "").startswith("http")][:5]
+                best = best_photo(str(ask.get("story") or "")[:200], str(ask.get("line") or "")[:400], pictures)
+            except Exception as error:
+                print(f"  best photo failed: {str(error)[:120]}", flush=True)
+                best = None
+            self._send(200, {"best": best})
             return
         brief = self.rfile.read(min(length, 60000)).decode("utf-8", "replace").strip()
         if not brief:

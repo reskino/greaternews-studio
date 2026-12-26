@@ -67,7 +67,15 @@ export type VideoScene = {
   captionLook?: CaptionLook;
   /** The opening card's moving picture: the card is redrawn each frame with its photo area alive. */
   opener?: Opener;
+  /** The closing card's words, apart from its background: they wait for the slide change (wordsAlpha). */
+  words?: HTMLCanvasElement;
 };
+
+/** How visible the closing card's words are, `localMs` into it. During the slide change (0) the last slide's words are
+ *  still there: both at once were unreadable for half a second (Dec 26). */
+export function wordsAlpha(localMs: number): number {
+  return Math.min(1, Math.max(0, localMs / 220));
+}
 
 /** What the opening card needs to move: its options, and footage of the story to cut to midway. */
 export type Opener = { options: CardOptions; clip: BeatClip | null };
@@ -928,23 +936,25 @@ export function closeQuestion(close?: string) {
 // the brand mark + follow call + source line. (The fixed logo fades out here, so this big mark is
 // still the only one on screen.)
 function renderCta(options: CardOptions, width: number, height: number, close?: string) {
-  const canvas = makeCanvas(width, height);
-  const ctx = canvas.getContext('2d') as Ctx;
-  ctx.fillStyle = BG;
-  ctx.fillRect(0, 0, width, height);
+  const bitmap = makeCanvas(width, height);
+  const back = bitmap.getContext('2d') as Ctx;
+  back.fillStyle = BG;
+  back.fillRect(0, 0, width, height);
   // The story's photo, blurred and darkened, behind the question (owner, Dec 25: pictures "in every
   // card or area"; the closing slide was plain black). Dark enough that the question reads first.
   if (options.photo) {
-    drawBlurredCover(ctx, options.photo, width, height);
-    ctx.fillStyle = 'rgba(6, 6, 6, 0.76)';
-    ctx.fillRect(0, 0, width, height);
+    drawBlurredCover(back, options.photo, width, height);
+    back.fillStyle = 'rgba(6, 6, 6, 0.76)';
+    back.fillRect(0, 0, width, height);
   }
-  const glow = ctx.createRadialGradient(width * 0.5, height * 0.42, 0, width * 0.5, height * 0.42, width * 0.7);
+  const glow = back.createRadialGradient(width * 0.5, height * 0.42, 0, width * 0.5, height * 0.42, width * 0.7);
   glow.addColorStop(0, 'rgba(243, 196, 87, 0.1)');
   glow.addColorStop(1, 'rgba(243, 196, 87, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, width, height);
+  back.fillStyle = glow;
+  back.fillRect(0, 0, width, height);
 
+  const words = makeCanvas(width, height);
+  const ctx = words.getContext('2d') as Ctx;
   const tall = isTall(width, height);
   const ask = closeQuestion(close);
   ctx.textAlign = 'center';
@@ -1011,7 +1021,7 @@ function renderCta(options: CardOptions, width: number, height: number, close?: 
     const base = tall ? height - Math.round(height * 0.36) : height - Math.round(height * 0.08);
     ctx.fillText(source.length > 70 ? `${source.slice(0, 69)}…` : source, width / 2, Math.max(base, tagY + tagFont + Math.round(height * 0.04)));
   }
-  return canvas;
+  return { bitmap, words };
 }
 
 // Opening card captions (only when the voice opens with a hook rather than reading the headline):
@@ -1051,6 +1061,6 @@ export function buildScenes(options: CardOptions, beats: string[], beatPhotos: B
     const media = plan.kind === 'own' ? beatPhotos[index] ?? null : plan.kind === 'reuse' ? plan.reuse : null;
     scenes.push(renderBeat(options, beat, index, clean.length, media, width, height, plan.kind === 'main'));
   });
-  scenes.push({ bitmap: renderCta(options, width, height, close), durationMs: 2600, kind: 'cta' });
+  scenes.push({ ...renderCta(options, width, height, close), durationMs: 2600, kind: 'cta' });
   return scenes.map((scene) => ({ ...scene, captionLook: options.captionLook }));
 }

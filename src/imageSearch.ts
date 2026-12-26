@@ -1,3 +1,4 @@
+import { looksDrawn } from './photoLook';
 import { PROXY, proxyFetch, proxyUrl } from './proxy';
 
 /** A Wikimedia API answer, asked for again while their servers are busy. A busy search replies 200 with an
@@ -752,7 +753,7 @@ export function photoKey(src: string): string {
 }
 
 // `credit` goes on the card, `fullCredit` (the whole name) into the render report and the post's text.
-export type PhotoPick = { image: HTMLImageElement; title: string; credit: string; fullCredit: string; url: string };
+export type PhotoPick = { image: HTMLImageElement; title: string; credit: string; fullCredit: string; url: string; graphic?: boolean };
 
 // GreaterNews is a commercial page that crops and overlays photos, so NonCommercial (NC) and
 // NoDerivatives (ND) licences are out — a CC BY-NC-ND World Bank photo reached a Dec 2026 video.
@@ -784,6 +785,11 @@ export function isGraphic(url: string): boolean {
   return /\.svg$/i.test(name) || /\b(logo|wordmark|emblem|coat of arms|map|locator)\d*\b/i.test(name) || /^flag of .*\.(png|gif)$/i.test(name);
 }
 
+// The same for a loaded picture, where the name doesn't always say it ("Ghana_Police.png" is the police crest).
+export function isDrawing(pick: PhotoPick): boolean {
+  return pick.graphic ?? isGraphic(pick.url);
+}
+
 async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<PhotoPick | null> {
   // No human reviews these before they're scheduled, so be strict: only the lead image of the
   // article the query names, then keyword matches that are demonstrably OF the query.
@@ -798,21 +804,26 @@ async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<
     .filter((result) => !exclude?.has(photoKey(result.fullUrl)))
     .filter((result) => usableLicense(result.license));
   const licensed = [...usable.filter((result) => !isGraphic(result.fullUrl)), ...usable.filter((result) => isGraphic(result.fullUrl))];
+  let drawing: PhotoPick | null = null;
   for (const candidate of licensed.slice(0, 5)) {
+    if (drawing && isGraphic(candidate.fullUrl)) break; // only more logos and maps from here on
     try {
       const image = await loadImageWithProxyFallback(candidate.fullUrl);
-      return {
+      const pick: PhotoPick = {
         image,
         title: candidate.title,
         credit: `Photo: ${cleanAuthor(candidate.author)} (${candidate.license})`,
         fullCredit: `Photo: ${authorName(candidate.author)} (${candidate.license})`,
         url: candidate.fullUrl,
+        graphic: isGraphic(candidate.fullUrl) || looksDrawn(image, candidate.fullUrl),
       };
+      if (!pick.graphic) return pick;
+      drawing ??= pick;
     } catch {
       // Try the next candidate.
     }
   }
-  return null;
+  return drawing;
 }
 
 // Broad web tier (Serper / Google Images) — far better relevance, but rights aren't guaranteed.

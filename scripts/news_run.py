@@ -228,6 +228,11 @@ def queue_items(label):
         return []
 
 
+def story_slug(it):
+    """The story a post is about: the name of its video or card, without the size."""
+    return re.sub(r"_(9x16|4x5)\.\w+$", "", os.path.basename(it.get("video") or it.get("image") or ""))
+
+
 def fallback_to_images(label, notes):
     """A story whose video didn't render still gets posted — as its card image — instead of failing."""
     p = os.path.join(CONTENT, f"queue_{label}.json")
@@ -321,9 +326,8 @@ def photo_credits(label, it):
     named (owner, Dec 26: "we can equally add them to our sources"). A video also names its licensed photos
     ("Photo: Author (CC BY-SA 4.0)" in the render report), as CC BY and BY-SA ask; a picture post has that credit
     on the card. Pexels and public-domain photos need none."""
-    slug = re.sub(r"_(9x16|4x5)\.\w+$", "", os.path.basename(it.get("video") or it.get("image") or ""))
     try:
-        report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8"))
+        report = json.load(open(os.path.join(CONTENT, label, "assets", f"{story_slug(it)}.render.json"), encoding="utf-8"))
     except (OSError, ValueError):
         return []
     shown = [report.get("photo") or {}]
@@ -587,14 +591,21 @@ def video_plan(slot, count, day):
 def assign_voices(label, slot, notes):
     """Give each narrated video its voice and look before rendering. They are written into the cards file, so
     a video the supervisor re-makes on its own keeps them (alone in the list, it used to get the first
-    card's look from the app's rotation). A card that already names a voice or look keeps it."""
+    card's look from the app's rotation). A card that already names a voice or look keeps it. A story that isn't
+    posted keeps its card but gets no video: one took four minutes and part of the day's voice allowance for
+    nothing (Dec 26)."""
     p = os.path.join(CONTENT, f"cards_{label}.json")
     try:
         spec = json.load(open(p, encoding="utf-8"))
     except (OSError, ValueError):
         return
-    videos = [c for c in spec.get("cards", []) if c.get("voice") == "groq" and c.get("narration")]
-    changed = False
+    posted, changed = {story_slug(i) for i in queue_items(label) if i.get("platform") == "facebook"}, False
+    for c in spec.get("cards", []):
+        if posted and c.get("video") and c.get("slug") not in posted:
+            c["video"] = False
+            changed = True
+            notes.append(f"No video for '{str(c.get('headline'))[:50]}': the story isn't posted, only its card is made.")
+    videos = [c for c in spec.get("cards", []) if c.get("video") and c.get("voice") == "groq" and c.get("narration")]
     for c, plan in zip(videos, video_plan(slot, len(videos), date.fromisoformat(label[:10]))):
         for key, value in plan.items():
             if not c.get(key):

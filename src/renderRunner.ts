@@ -4,7 +4,7 @@
 import type { BeatLayout, CaptionLook, CardFormat, CardOptions, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
 import { drawCard, formatSizes, pointsFromScenes, rotationFor } from './cardEngine';
 import { fetchArticleImage } from './article';
-import { extractEntities, findBestPhoto, isGraphic, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey, plainSubject, type PhotoPick } from './imageSearch';
+import { extractEntities, findBestPhoto, isDrawing, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey, plainSubject, type PhotoPick } from './imageSearch';
 import { exportCardVideo, videoExportSupported } from './videoExport';
 import type { VideoSound } from './videoExport';
 import { findBestClip, loadClipVideo } from './newsClips';
@@ -12,6 +12,7 @@ import { isBeatClip } from './videoScenes';
 import { trackForMood } from './music';
 import type { MusicTrack } from './music';
 import { rememberFaces } from './faceCrop';
+import { isNightPicture } from './photoLook';
 import { planBeats, type BeatClip, type BeatMedia } from './videoScenes';
 
 // render_assets.py gives its port in the page's address: another program may hold the usual one for a moment.
@@ -90,9 +91,22 @@ async function looksRight(url: string, query: string, line: string, story: strin
   return strict ? data.ok === true : data.ok !== false;
 }
 
+// The best main photo of several second-best ones, judged side by side (resolver.best_photo): its place in the list,
+// -1 = none of them, null = no answer.
+async function bestOf(pictures: { url: string; title: string; query: string; note?: string }[], story: string, line: string): Promise<number | null> {
+  const response = await fetch(`${HELPER}/bestphoto`, {
+    method: 'POST',
+    body: JSON.stringify({ story, line, pictures: pictures.map(({ url, title, query, note }) => ({ url, title, query, note })) }),
+    signal: AbortSignal.timeout(200_000),
+  }).catch(() => null);
+  if (!response?.ok) return null;
+  const { best } = (await response.json().catch(() => ({}))) as { best?: number | null };
+  return typeof best === 'number' && best < pictures.length ? best : null;
+}
+
 // Where the faces are in a photo, so the card and the slides don't cut through one (faceCrop.ts). Without an answer
 // the usual cut stays.
-async function noteFaces(photo: HTMLImageElement) {
+async function noteFaces(photo: HTMLImageElement): Promise<number | null> {
   try {
     const scale = Math.min(1, 640 / Math.max(photo.naturalWidth, photo.naturalHeight));
     const canvas = document.createElement('canvas');
@@ -100,12 +114,21 @@ async function noteFaces(photo: HTMLImageElement) {
     canvas.height = Math.round(photo.naturalHeight * scale);
     canvas.getContext('2d')?.drawImage(photo, 0, 0, canvas.width, canvas.height);
     const picture = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.85));
-    if (!picture) return;
+    if (!picture) return null;
     const response = await fetch(`${HELPER}/faces`, { method: 'POST', body: picture, signal: AbortSignal.timeout(20_000) });
-    if (response.ok) rememberFaces(photo, ((await response.json()) as { faces?: number[][] }).faces ?? []);
+    if (!response.ok) return null;
+    const faces = ((await response.json()) as { faces?: number[][] }).faces ?? [];
+    rememberFaces(photo, faces);
+    return faces.length;
   } catch {
-    // The usual cut.
+    return null; // The usual cut.
   }
+}
+
+// A city at night makes a dark card (owner, Dec 24: "it makes the cards a little dark"). A picture with a face in it
+// never counts as one: darkness says nothing about a portrait, least of all a dark-skinned person's.
+async function tooDark(photo: HTMLImageElement): Promise<boolean> {
+  return isNightPicture(photo) && (await noteFaces(photo)) === 0;
 }
 
 // The owner's own footage (footage/ on the PC, named for what it shows): real video of the story,
@@ -366,29 +389,37 @@ async function run() {
       let photoCredit = '';
       const report: RenderReport = { slug: card.slug, photo: { source: 'none', credit: '' }, beats: [], files: [], errors: [] };
 
-      type Found = { pick: PhotoPick; source: 'justice' | 'search' | 'fallback'; query: string };
+      type Found = { pick: PhotoPick; source: 'justice' | 'search' | 'fallback' | 'stock'; query: string; id?: string; note?: string };
       const suits = ({ pick, query }: Found, outletWaits = false) =>
         looksRight(pick.url, query, card.subline || card.attribution || '', card.headline ?? '', { title: pick.title, outletWaits });
-      const usePhoto = ({ pick, source, query }: Found) => {
+      const usePhoto = ({ pick, source, query, id }: Found) => {
         photo = pick.image;
         photoCredit = pick.credit;
-        report.photo = { source, query, credit: pick.fullCredit, url: pick.url };
+        report.photo = { source, query, credit: pick.fullCredit, url: pick.url, ...(id ? { id } : {}) };
       };
-      // A library photo goes on the card when it suits the story. A logo, flag or map, and one that was turned down,
-      // are kept for when nothing better turns up (Dec 2026: a church in Queens, New York, for the Black Queens).
-      const spare: { graphic?: Found; refused?: Found } = {};
+      // What to tell the model about a picture that isn't a clear photo ('' for one that is).
+      const weakness = async (pick: PhotoPick) =>
+        (isDrawing(pick) ? 'a logo, flag or map' : (await tooDark(pick.image)) ? 'a dark night picture' : '');
+      // A photo of the card's own subject goes on the card when it suits the story. A logo, flag or map of it, a night
+      // picture and the story's other subjects are second best: they are kept, and the best of them is chosen side by
+      // side. One that was turned down is the very last resort (a church in Queens, New York, for the Black Queens).
+      const pool: Found[] = [];
+      let refused: Found | null = null;
       const consider = async (found: Found) => {
         never.push(photoKey(found.pick.url));   // asked about once: the next search finds another one
-        if (isGraphic(found.pick.url)) {
-          spare.graphic ??= found;
-          log(`${card.slug}: only a logo, flag or map for "${found.query}" — looking for a photo`);
-        } else if (await suits(found)) {
-          usePhoto(found);
-          log(`${card.slug}: photo via ${found.source === 'fallback' ? 'fallback ' : ''}"${found.query}" — ${found.pick.credit}`, 'ok');
-        } else {
-          spare.refused ??= found;
+        if (!isDrawing(found.pick) && !(await suits(found))) {
+          refused ??= found;
           log(`${card.slug}: the photo for "${found.query}" doesn't suit the story — looking for another`);
+          return;
         }
+        const note = await weakness(found.pick);
+        if (note) {
+          pool.push({ ...found, note });
+          log(`${card.slug}: only ${note} for "${found.query}" — looking for something better`);
+          return;
+        }
+        usePhoto(found);
+        log(`${card.slug}: photo via "${found.query}" — ${found.pick.credit}`, 'ok');
       };
 
       if (card.photoUrl) {
@@ -406,7 +437,7 @@ async function run() {
       if (!photo && justiceQuery) {
         const best = await findFresh(justiceQuery);
         const found: Found | null = best && { pick: best, source: 'justice', query: justiceQuery };
-        if (found && !isGraphic(found.pick.url) && (await suits(found))) {   // a London court is no picture of a road crash
+        if (found && !isDrawing(found.pick) && (await suits(found))) {   // a London court is no picture of a road crash
           usePhoto(found);
           log(`${card.slug}: sensitive story — neutral justice image (${found.pick.credit})`, 'ok');
         }
@@ -418,7 +449,7 @@ async function run() {
       if (!photo && card.articleUrl && card.photoQuery) {
         const best = await search(card.photoQuery, [...recent, ...never], true);
         const ours: Found | null = best && { pick: best, source: 'search', query: card.photoQuery };
-        if (ours && !isGraphic(ours.pick.url) && (await suits(ours, true))) {
+        if (ours && !isDrawing(ours.pick) && (await suits(ours, true)) && !(await tooDark(ours.pick.image))) {
           usePhoto(ours);
           log(`${card.slug}: our own photo "${card.photoQuery}" shows the story — ${ours.pick.credit}`, 'ok');
         } else if (ours) {
@@ -467,53 +498,68 @@ async function run() {
           return true;
         });
         for (const query of extra.slice(0, 5)) {
+          if (pool.length >= 4) break;
           const best = await findFresh(query);
-          if (best) await consider({ pick: best, source: 'fallback', query });
-          if (photo) break;
+          if (!best) continue;
+          never.push(photoKey(best.url));
+          pool.push({ pick: best, source: 'fallback', query, note: await weakness(best) });
         }
-        // Last try before the placeholder (owner, Dec 24: "every card should at least have a good
-        // corresponding image"): a generic stock photo of what the story is about, looked at by a model
-        // first. The writer's first b-roll subject, else fresh subjects (never for a story deliberately
-        // left without a photo subject). A stock photo the editor rejected comes back as "pxp:<id>".
-        if (!photo) {
-          const rejectedStock = new Set((card.rejectedPictures ?? []).filter((key) => key.startsWith('pxp:')).map((key) => key.slice(4)));
-          const story = card.headline ?? '';
-          const line = [card.headline, card.subline].filter(Boolean).join(' — ');
-          // The stock subject this card already showed (pinned by the supervisor, so a re-render keeps the
-          // same photo: Dec 25 a re-pinned b-roll subject lost a card its photo and the story was held),
-          // then the writer's b-roll subjects for every slide (calm ones for a tragedy), then fresh ones.
-          const generic: string[] = [];
-          const addSubject = (subject: string) => {
-            const key = subject.trim().toLowerCase();
-            if (key && !generic.some((known) => known.toLowerCase() === key)) generic.push(subject.trim());
-          };
-          if (card.photoStock) addSubject(card.photoStock);
-          (card.brollQueries ?? []).forEach((query) => alternatives(query).forEach(addSubject));
-          const tryStock = async (subjects: string[]) => {
-            for (const query of subjects) {
-              const found = await withTimeout(stockPhoto(query, line, rejectedStock, story), 210_000).catch(() => null);
-              if (found) {
-                photo = found.image;
-                photoCredit = '';
-                report.photo = { source: 'stock', query, credit: '', url: found.url, id: found.id };
-                log(`${card.slug}: photo via stock "${query}" (looked at first)`, 'ok');
-                return;
-              }
+        // A generic stock photo of what the story is about, looked at by a model first (owner, Dec 24: "every card
+        // should at least have a good corresponding image"): one more to choose from, and the last try when there is
+        // nothing else. A stock photo the editor rejected comes back as "pxp:<id>".
+        const rejectedStock = new Set((card.rejectedPictures ?? []).filter((key) => key.startsWith('pxp:')).map((key) => key.slice(4)));
+        const story = card.headline ?? '';
+        const line = [card.headline, card.subline].filter(Boolean).join(' — ');
+        // The stock subject this card already showed (pinned by the supervisor, so a re-render keeps the
+        // same photo: Dec 25 a re-pinned b-roll subject lost a card its photo and the story was held),
+        // then the writer's b-roll subjects for every slide (calm ones for a tragedy), then fresh ones.
+        const generic: string[] = [];
+        const addSubject = (subject: string) => {
+          const key = subject.trim().toLowerCase();
+          if (key && !generic.some((known) => known.toLowerCase() === key)) generic.push(subject.trim());
+        };
+        if (card.photoStock) addSubject(card.photoStock);
+        (card.brollQueries ?? []).forEach((query) => alternatives(query).forEach(addSubject));
+        const findStock = async (subjects: string[]): Promise<Found | null> => {
+          for (const query of subjects) {
+            const found = await withTimeout(stockPhoto(query, line, rejectedStock, story), 210_000).catch(() => null);
+            if (found) {
+              return { pick: { image: found.image, title: `stock photo: ${query}`, credit: '', fullCredit: '', url: found.url, graphic: false }, source: 'stock', query, id: found.id };
             }
-          };
-          await tryStock(generic.slice(0, 4));
-          if (!photo) {   // fresh subjects always get the last tries (a no-match is cached, so this stays quick)
+          }
+          return null;
+        };
+        if (pool.length) {
+          const stock = await findStock(generic.slice(0, 2));
+          if (stock) pool.push(stock);
+          const best = await bestOf(pool.map(({ pick, query, note }) => ({ url: pick.url, title: pick.title, query, note })), story, card.subline || card.attribution || '');
+          // Without an answer: the first real photo by day. The others wait for the stock tries below.
+          const chosen = best === null ? pool.find((found) => !found.note) : pool[best];
+          if (chosen) {
+            usePhoto(chosen);
+            log(`${card.slug}: photo via ${chosen.source} "${chosen.query}"${chosen.note ? `, ${chosen.note}` : ''}, ${best === null ? 'the first' : 'the best'} of ${pool.length} — ${chosen.pick.credit || 'stock'}`, 'ok');
+          } else {
+            log(`${card.slug}: none of ${pool.length} picture(s) tells the story — trying stock photos`);
+          }
+        }
+        if (!photo) {
+          let stock = await findStock(generic.slice(0, 4));
+          if (!stock) {   // fresh subjects always get the last tries (a no-match is cached, so this stays quick)
             const names = [card.photoQuery, ...(card.photoFallbacks ?? [])].filter((name): name is string => !!name && !!name.trim());
             const fresh = (await slideSubjects(story, line, [...tried, ...generic], names))
               .filter((item) => item.kind === 'broll' && !generic.some((known) => known.toLowerCase() === item.subject.toLowerCase()))
               .map((item) => item.subject);
-            await tryStock(fresh.slice(0, 2));
+            stock = await findStock(fresh.slice(0, 2));
+          }
+          if (stock) {
+            usePhoto(stock);
+            log(`${card.slug}: photo via stock "${stock.query}" (looked at first)`, 'ok');
           }
         }
-        const last = spare.graphic ?? spare.refused;   // the supervisor's editor still looks at it
+        const last = pool.find((found) => found.source !== 'stock') ?? refused;   // the supervisor's editor still looks at it
         if (!photo && last) {
           usePhoto(last);
-          log(`${card.slug}: nothing better than ${last === spare.graphic ? 'the logo, flag or map' : 'the photo that was turned down'} for "${last.query}"`);
+          log(`${card.slug}: nothing better than ${last.note || 'the photo that was turned down'} for "${last.query}"`);
         }
         if (!photo) {
           log(`${card.slug}: NO PHOTO — placeholder used (the supervisor will hold or repair this card)`, 'err');
@@ -663,6 +709,7 @@ async function run() {
         // 4. Stock footage of what the line shows, else 5. a stock photo of it.
         const usedStock = new Set<string>(rejectedAs('px:'));
         const usedStockPhotos = new Set<string>(rejectedAs('pxp:'));
+        if (report.photo.source === 'stock' && report.photo.id) usedStockPhotos.add(report.photo.id); // the opening card shows it
         const stockPicture = async (index: number, subjects: string[]) => {
           for (const query of subjects) {
             const found = await withTimeout(stockClip(query, lineOf(index), usedStock, story), 210_000).catch(() => null);
