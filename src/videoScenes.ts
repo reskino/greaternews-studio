@@ -10,7 +10,7 @@
 // landscape news photo stretched to fill 9:16 turns into blur), a section chip + progress dashes,
 // and the caption left-aligned with names and numbers in the accent colour. The text is its own
 // layer so each line slides in after the scene appears.
-import type { CardOptions } from './cardEngine';
+import type { CaptionLook, CardOptions, PhotoView } from './cardEngine';
 import { drawCard, formatSizes, STORY_SAFE_TOP } from './cardEngine';
 import { keyWordFlags } from './captionHighlight';
 
@@ -24,14 +24,26 @@ type Ctx = CanvasRenderingContext2D & { letterSpacing?: string };
 
 export type SceneKind = 'hero' | 'beat-photo' | 'beat-brand' | 'beat-clip' | 'cta';
 /** Real news footage for a beat (see newsClips.ts): played inside the beat's media frame. */
-export type BeatClip = { video: HTMLVideoElement; label: string; start: number; credit?: string; source?: 'news' }; // label: logs only, never drawn; source 'news' = licensed newsroom footage (scripts/news_footage.py)
+// label: logs only, never drawn; source 'news' = licensed newsroom footage (scripts/news_footage.py);
+// real = footage of the story itself (own, newsroom or a named Commons clip), not a stock look-alike.
+export type BeatClip = { video: HTMLVideoElement; label: string; start: number; credit?: string; source?: 'news'; real?: boolean };
 export type BeatMedia = HTMLImageElement | BeatClip | null;
 export type Rect = { x: number; y: number; w: number; h: number };
 /** A region of a scene's text layer that animates in on its own (staggered entrance). */
 export type ScenePiece = Rect & { delayMs: number };
 /** The beat's photo / clip window: drawn every frame with a slow push-in. */
 // fade: the 'full' layout's edge-to-edge media, whose lower part melts into the dark slide.
-export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean; shade?: number };
+// effect / second / focus: a story picture shown again (see planBeats).
+export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean; shade?: number; effect?: ReuseEffect; second?: HTMLImageElement | null; focus?: number };
+
+/** A slide nothing new fits shows the story's own pictures again with an effect (owner, Dec 25: "we can
+ *  use effects with same images with different effects, splits"): 'split' puts two of them side by side,
+ *  'detail' is a tight crop of another part of one, 'pan' a slow pan across one. */
+export type ReuseEffect = 'split' | 'detail' | 'pan';
+export type BeatReuse = { reuse: ReuseEffect; photo: HTMLImageElement | null; clip: BeatClip | null; second: HTMLImageElement | null; focus: number };
+/** What a slide shows: its own picture, the card's main photo (once per video), the story's pictures again
+ *  with an effect, or text (only when the video has no picture at all). */
+export type BeatPlan = { kind: 'own' | 'main' | 'text' } | { kind: 'reuse'; reuse: BeatReuse };
 
 /**
  * hero / cta: `bitmap` is the whole slide (zoomed as one).
@@ -51,10 +63,110 @@ export type VideoScene = {
   /** The words spoken during this slide and when each starts (ms into the slide), filled in by the
    *  video timeline from the voice itself, shown as subtitles. */
   subtitle?: { words: string[]; starts: number[] };
+  captionLook?: CaptionLook;
+  /** The opening card's moving picture: the card is redrawn each frame with its photo area alive. */
+  opener?: Opener;
 };
 
-export function isBeatClip(media: BeatMedia | undefined): media is BeatClip {
+/** What the opening card needs to move: its options, and footage of the story to cut to midway. */
+export type Opener = { options: CardOptions; clip: BeatClip | null };
+
+/** When the opener's picture changes (ms into it): a cut to footage, or to a closer crop of the photo.
+ *  Around halfway, so something new happens before viewers have seen enough; null = too short to cut. */
+export function openerCut(durationMs: number): number | null {
+  return durationMs < 3200 ? null : Math.min(3000, Math.max(1800, durationMs / 2));
+}
+
+/** The opener's photo area at `localMs`: the photo settles from a closer crop, pushes in slowly, then cuts. */
+export function openerView(opener: Opener, localMs: number, durationMs: number): PhotoView | undefined {
+  const photo = opener.options.photo;
+  if (!photo) return undefined;
+  const cut = openerCut(durationMs);
+  const after = cut !== null && localMs >= cut;
+  const video = opener.clip?.video;
+  if (after && video && video.videoWidth > 0) {
+    return { source: video, width: video.videoWidth, height: video.videoHeight, zoom: 1 };
+  }
+  const settle = 1 - Math.pow(1 - Math.min(1, Math.max(0, localMs) / 700), 3);
+  const push = 0.06 * Math.min(1, Math.max(0, localMs) / Math.max(1, durationMs));
+  // The closer crop trims less off the top, so a face high in the photo stays in the frame.
+  return { source: photo, width: photo.width, height: photo.height, zoom: 1 + 0.12 * (1 - settle) + push + (after ? 0.26 : 0), anchorY: after ? 0.2 : undefined };
+}
+
+/** The story's own footage plays in the opener and goes on in its slide. When the clip is too short for
+ *  both, the opener keeps its photo, so nobody sees the same seconds twice in a row. */
+export function shareOpenerClip(scenes: VideoScene[]): void {
+  const opener = scenes[0]?.opener;
+  const clip = opener?.clip;
+  if (!opener || !clip) return;
+  const cut = openerCut(scenes[0].durationMs);
+  const slide = scenes.find((scene) => scene.clip && (scene.clip.video.currentSrc || scene.clip.video.src) === (clip.video.currentSrc || clip.video.src));
+  if (cut === null) {
+    opener.clip = null;
+  } else if (slide?.clip) {
+    const next = slide.clip.start + (scenes[0].durationMs - cut) / 1000;
+    const length = Number.isFinite(slide.clip.video.duration) ? slide.clip.video.duration : 0;
+    if (length - next >= slide.durationMs / 1000) slide.clip = { ...slide.clip, start: next };
+    else opener.clip = null;
+  }
+}
+
+export function isBeatClip(media: BeatMedia | BeatReuse | undefined): media is BeatClip {
   return !!media && typeof media === 'object' && 'video' in media;
+}
+
+export function isBeatReuse(media: BeatMedia | BeatReuse | undefined): media is BeatReuse {
+  return !!media && typeof media === 'object' && 'reuse' in media;
+}
+
+/**
+ * Plan every slide: its own picture; else the card's main photo, once; else the story's pictures again
+ * with an effect, rotating split / detail / pan and preferring pictures the slides next to it don't show;
+ * else (no picture anywhere in the video) text. The video and the render report both use this plan, so
+ * the supervisor knows which slides are reused by design.
+ */
+export function planBeats(beatPhotos: BeatMedia[], count: number, mainPhoto: HTMLImageElement | null): BeatPlan[] {
+  const media = Array.from({ length: count }, (_, index) => beatPhotos[index] ?? null);
+  const plans: BeatPlan[] = media.map((item) => ({ kind: item ? 'own' : 'text' }));
+  const shown: Array<HTMLImageElement | BeatClip | null> = [...media];
+  const mainAt = media.findIndex((item) => !item);
+  if (mainPhoto && mainAt >= 0) {
+    plans[mainAt] = { kind: 'main' };
+    shown[mainAt] = mainPhoto;
+  }
+  const photos: HTMLImageElement[] = [];
+  for (const item of [mainPhoto, ...media]) {
+    if (item && !isBeatClip(item) && !photos.includes(item)) photos.push(item);
+  }
+  const clips = media.filter(isBeatClip);
+  if (!photos.length && !clips.length) return plans;
+  let made = 0;
+  plans.forEach((plan, index) => {
+    if (plan.kind !== 'text') return;
+    const near = new Set([shown[index - 1], shown[index + 1]].filter(Boolean));
+    const prefer = <T>(items: T[]) => [...items.filter((item) => !near.has(item as never)), ...items.filter((item) => near.has(item as never))];
+    const focus = made % 2 === 0 ? 0.25 : 0.75;
+    if (photos.length) {
+      const pool = prefer(photos);
+      const effects: ReuseEffect[] = pool.length >= 2 ? ['split', 'detail', 'pan'] : ['detail', 'pan'];
+      const effect = effects[made % effects.length];
+      const first = pool[Math.floor(made / effects.length) % pool.length];
+      const second = effect === 'split'
+        ? pool.find((photo) => photo !== first && !near.has(photo)) ?? pool.find((photo) => photo !== first) ?? null
+        : null;
+      plans[index] = { kind: 'reuse', reuse: { reuse: effect, photo: first, clip: null, second, focus } };
+      shown[index] = first;
+    } else {
+      // Footage only: another part of the same clip (when it is long enough), zoomed or panned.
+      const base = prefer(clips)[made % clips.length];
+      const length = Number.isFinite(base.video.duration) ? base.video.duration : 0;
+      const start = length - base.start > 9 ? base.start + Math.min(6, (length - base.start) / 2) : base.start;
+      plans[index] = { kind: 'reuse', reuse: { reuse: made % 2 === 0 ? 'detail' : 'pan', photo: null, clip: { ...base, start }, second: null, focus } };
+      shown[index] = base;
+    }
+    made += 1;
+  });
+  return plans;
 }
 
 function makeCanvas(width: number, height: number) {
@@ -309,9 +421,11 @@ function drawBackdropGlow(ctx: Ctx, width: number, height: number, strength: num
   ctx.fillRect(0, height * 0.55, width, height * 0.45);
 }
 
-function renderBeat(options: CardOptions, beat: Beat, index: number, count: number, media: BeatMedia, width: number, height: number, allowMainPhoto = true): VideoScene {
-  const clip = isBeatClip(media) ? media : null;
-  const photo = clip ? null : (media as HTMLImageElement | null) ?? (allowMainPhoto ? options.photo : null);
+function renderBeat(options: CardOptions, beat: Beat, index: number, count: number, media: BeatMedia | BeatReuse, width: number, height: number, allowMainPhoto = true): VideoScene {
+  const reuse = isBeatReuse(media) ? media : null;
+  const clip = reuse ? reuse.clip : isBeatClip(media) ? media : null;
+  const photo = reuse ? reuse.photo : clip ? null : (media as HTMLImageElement | null) ?? (allowMainPhoto ? options.photo : null);
+  const effect = reuse ? { effect: reuse.reuse, second: reuse.second, focus: reuse.focus } : {};
   // A text slide still gets the main photo as its blurred backdrop, so it doesn't look empty.
   const backdrop = clip ? null : photo ?? options.photo;
   const source = clip ? clip.video : photo;
@@ -373,20 +487,20 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
     rowY = Math.max(fullTextTop, zone.bottom - textBlock);
     // The media reaches down behind the label row, so its faded foot meets the text with no dark gap.
     const reach = Math.round(Math.min(height * (tall ? 0.62 : 0.66), Math.max(fullH, rowY + rowH + gapRow)));
-    frame = { x: 0, y: 0, w: width, h: reach, r: 0, photo, clip, fade: true };
+    frame = { x: 0, y: 0, w: width, h: reach, r: 0, photo, clip, fade: true, ...effect };
   } else if (card) {
     rowX = zone.side + cardPad;
     rowY = zone.bottom - cardPad - textBlock;
     // The shade starts a little above the label row and is darkest behind the heading.
     const shade = Math.max(0.2, (rowY - zone.top - zoneH * 0.16) / zoneH);
-    frame = { x: zone.side, y: zone.top, w: innerW, h: zoneH, r: Math.round(width * 0.032), photo, clip, shade };
+    frame = { x: zone.side, y: zone.top, w: innerW, h: zoneH, r: Math.round(width * 0.032), photo, clip, shade, ...effect };
   } else if (source) {
     // 'stacked': text first, the framed photo / footage under it.
     const want = innerW * Math.max(0.5625, Math.min(1, mediaAspect)); // 16:9 … 1:1, never a tall sliver
     const frameH = Math.round(Math.max(minFrameH, Math.min(want, zoneH - gapFrame - textBlock)));
     const group = frameH + gapFrame + textBlock;
     const top = Math.round(zone.top + Math.max(0, zoneH - group) * 0.4);
-    frame = { x: zone.side, y: top + textBlock + gapFrame, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip };
+    frame = { x: zone.side, y: top + textBlock + gapFrame, w: innerW, h: frameH, r: Math.round(width * 0.032), photo, clip, ...effect };
     rowY = top;
   } else {
     rowY = Math.round(zone.top + Math.max(0, zoneH - textBlock) * 0.42);
@@ -443,30 +557,48 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
 
 // ---- live subtitles ------------------------------------------------------------------------------
 
-/** Groups of up to 3 words (and ~22 characters): one group on screen at a time. */
 // Words a caption group shouldn't end on ("HE BECAME A", "OF DOLLARS AND"): they lean on the next word.
 const LEANING = new Set(['a', 'an', 'the', 'of', 'to', 'in', 'on', 'at', 'for', 'and', 'or', 'but', 'nor', 'with',
   'from', 'by', 'as', 'into', 'onto', 'over', 'under', 'about', 'after', 'before', 'than', 'like', 'his', 'her',
   'its', 'their', 'our', 'your', 'my', 'this', 'that', 'these', 'those', 'is', 'was', 'are', 'were', 'be', 'been',
-  'has', 'have', 'had', 'will', 'would', 'can', 'could', 'not', 'no', 'very', 'more', 'most', 'mr', 'mrs', 'dr']);
+  'has', 'have', 'had', 'will', 'would', 'can', 'could', 'not', 'no', 'very', 'more', 'most', 'mr', 'mrs', 'dr',
+  'when', 'while', 'where', 'if', 'because', 'who', 'which']);
 const leans = (word: string) => LEANING.has(word.toLowerCase().replace(/[^a-z]/g, ''));
 
-export function subtitleChunks(words: string[]): number[][] {
+// An amount stays in one caption ("OVER ABOUT 3.17" / "MILLION CEDIS" split one): a number belongs with the word
+// after it, and so does its "million". A year stands alone.
+const SIZE = '(?:^|\\s)(?:hundred|thousand|million|billion|trillion)';
+const SIZE_WORD = new RegExp(`${SIZE}$`, 'i');
+const SIZE_NEXT = new RegExp(`${SIZE}[.!?;:,]?$`, 'i');
+const belongs = (word: string, next: string) => SIZE_NEXT.test(next) || SIZE_WORD.test(word) || (/\d$/.test(word) && !/^(19|20)\d\d$/.test(word));
+
+// A whole phrase on two lines; a comma only ends it once it is long enough to stand alone.
+const PHRASE_GROUPS = { most: 7, chars: 36, comma: 4 };
+
+/** Groups of up to 3 words (and ~22 characters), 4 when the last one ends the phrase or an amount: one group on screen at a time. */
+export function subtitleChunks(words: string[], { most, chars: maxChars, comma } = { most: 3, chars: 22, comma: 1 }): number[][] {
   const chunks: number[][] = [];
   let current: number[] = [];
   let chars = 0;
   words.forEach((word, i) => {
-    if (current.length && (current.length >= 3 || chars + word.length > 22)) {
-      // Carry a trailing "a" / "of" / "and" into the next group, so each group reads as a phrase.
+    // A phrase may run a little over rather than leave its last word alone on the screen ("THE GULF / WAR,").
+    const lastWord = /[.!?;:,]$/.test(word) && chars + word.length <= maxChars + (comma > 1 ? 10 : 4);
+    const amount = i > 0 && belongs(words[i - 1], word) && current.length <= most && chars + word.length <= maxChars + 4;
+    if (current.length && !lastWord && !amount && (current.length >= most || chars + word.length > maxChars)) {
+      // An amount that doesn't fit goes to the next group whole, and so does a trailing "a" / "of" / "and":
+      // each group reads as a phrase.
       const carry: number[] = [];
-      while (current.length > 1 && carry.length < 2 && leans(words[current[current.length - 1]])) carry.unshift(current.pop() as number);
+      const last = () => words[current[current.length - 1]];
+      while (current.length > 1 && belongs(last(), words[i - carry.length])) carry.unshift(current.pop() as number);
+      if (carry.length && belongs(last(), words[i - carry.length])) current.push(...carry.splice(0)); // longer than a caption: it has to break
+      else if (!carry.length) while (current.length > 1 && carry.length < 2 && leans(last())) carry.unshift(current.pop() as number);
       chunks.push(current);
       current = carry;
       chars = carry.reduce((n, k) => n + words[k].length + 1, 0);
     }
     current.push(i);
     chars += word.length + 1;
-    if (/[.!?,;:]$/.test(word)) {   // a pause ends the group
+    if (/[.!?;:]$/.test(word) || (word.endsWith(',') && current.length >= comma)) {   // a pause ends the group
       chunks.push(current);
       current = [];
       chars = 0;
@@ -486,6 +618,25 @@ export function wordAt(starts: number[], localMs: number) {
   return current;
 }
 
+const CAPTION_LEAST_MS = 450; // a caption gone sooner only flashes by
+const CAPTION_GAP = 0.36; // space between the words of a caption, in letter sizes: the font's own ran capitals together
+
+/** Start times moved just enough for each caption to stay `least` ms: half of what it lacks comes from the one
+ *  before when that has time to spare, the rest from the one after. The Deep Dives do the same (spaced()). */
+export function spacedStarts(starts: number[], least: number): number[] {
+  const out: number[] = [];
+  starts.forEach((t) => out.push(Math.max(out.length ? out[out.length - 1] : 0, t)));
+  for (let i = 0; i < out.length - 1; i += 1) {
+    const lack = least - (out[i + 1] - out[i]);
+    if (lack > 0) {
+      const spare = out[i] - (i ? out[i - 1] + least : 0);
+      out[i] -= Math.max(0, Math.min(lack / 2, spare));
+      out[i + 1] = out[i] + least;
+    }
+  }
+  return out;
+}
+
 /** Start times (ms) for words when the voice gave none: spread over the slide by each word's weight. */
 export function estimatedStarts(weights: number[], durationMs: number) {
   const lead = 120;
@@ -500,21 +651,41 @@ export function estimatedStarts(weights: number[], durationMs: number) {
   });
 }
 
-/** Deep Dive-style captions: the current word group in bold capitals on a dark pill, the word being
- *  said in gold. Drawn every frame inside the slide's reserved subtitle band. */
+/** How visible a slide's caption is while the next slide comes in (`a`: 0 to 1). It holds until its own slide is over
+ *  when the next caption takes the same place, and goes with its slide when that place gets something else. */
+export function captionAlpha(now: Pick<VideoScene, 'subRect'>, next: Pick<VideoScene, 'subRect' | 'subtitle'> | null, a: number) {
+  if (!next) return 1;
+  const samePlace = Boolean(next.subtitle?.words.length && next.subRect && now.subRect && Math.abs(next.subRect.y - now.subRect.y) < 2);
+  return samePlace ? 1 : 1 - a;
+}
+
+/** The live captions: the words being said, in one of three designs (CaptionLook). Drawn every frame inside
+ *  the slide's reserved subtitle band. */
 export function drawSubtitle(ctx: CanvasRenderingContext2D, scene: VideoScene, localMs: number, offsetX: number, accent: string) {
   const sub = scene.subtitle;
   const rect = scene.subRect;
   if (!sub || !rect || sub.words.length === 0) return;
-  const current = wordAt(sub.starts, localMs);
-  const chunk = subtitleChunks(sub.words).find((c) => c.includes(current)) ?? [];
-  if (chunk.length === 0) return;
-  const words = chunk.map((i) => sub.words[i].toUpperCase());
-  let font = Math.round(rect.h * 0.4);
+  const look = scene.captionLook ?? 'panel';
+  const chunks = subtitleChunks(sub.words, look === 'phrase' ? PHRASE_GROUPS : undefined);
+  const chunk = chunks[wordAt(spacedStarts(chunks.map((group) => sub.starts[group[0]] ?? 0), CAPTION_LEAST_MS), localMs)];
+  if (!chunk?.length) return;
+  const said = Math.max(0, Math.min(chunk.length - 1, wordAt(sub.starts, localMs) - chunk[0]));
   const c = ctx as Ctx;
+  c.save();
+  c.textAlign = 'left';
+  c.textBaseline = 'middle';
+  if (look === 'phrase') drawPhraseWords(c, rect, chunk.map((i) => sub.words[i]), said, offsetX, accent);
+  else if (look === 'pill') drawPillWords(c, rect, chunk.map((i) => sub.words[i].toUpperCase()), said, offsetX, accent);
+  else drawPanelWords(c, rect, chunk.map((i) => sub.words[i].toUpperCase()), said, offsetX, accent);
+  c.restore();
+}
+
+/** Bold capitals on a dark panel, the word being said in gold: the look of the page's best Reel so far. */
+function drawPanelWords(c: Ctx, rect: Rect, words: string[], said: number, offsetX: number, accent: string) {
+  let font = Math.round(rect.h * 0.4);
   const measure = () => {
     c.font = `800 ${font}px ${FONT_STACK}`;
-    return words.reduce((w, word, i) => w + c.measureText(word).width + (i ? c.measureText(' ').width : 0), 0);
+    return words.reduce((w, word, i) => w + c.measureText(word).width + (i ? font * CAPTION_GAP : 0), 0);
   };
   let textW = measure();
   while (textW > rect.w * 0.9 && font > rect.h * 0.22) {
@@ -526,37 +697,167 @@ export function drawSubtitle(ctx: CanvasRenderingContext2D, scene: VideoScene, l
   const pillW = Math.min(rect.w, textW + padX * 2);
   const x = Math.round(rect.x + (rect.w - pillW) / 2) + offsetX;
   const y = Math.round(rect.y + (rect.h - pillH) / 2);
-  c.save();
   roundRect(c, x, y, pillW, pillH, Math.round(pillH * 0.28));
   c.fillStyle = 'rgba(0, 0, 0, 0.66)';
   c.fill();
   c.textAlign = 'left';
   c.textBaseline = 'middle';
   let wx = x + (pillW - textW) / 2;
-  const space = c.measureText(' ').width;
+  const space = font * CAPTION_GAP;
   words.forEach((word, k) => {
-    c.fillStyle = chunk[k] === current ? accent : '#ffffff';
+    c.fillStyle = k === said ? accent : '#ffffff';
     c.fillText(word, wx, y + pillH / 2 + font * 0.04);
     wx += c.measureText(word).width + space;
   });
-  c.restore();
 }
 
-/** The beat's photo / clip inside its rounded frame, with a slow push-in (p = 0…1 through the scene). */
+/** Words over a picture need an edge of their own: white on a bright photo disappeared without one. */
+function edgedText(c: Ctx, text: string, x: number, y: number, font: number, fill: string) {
+  c.lineJoin = 'round';
+  c.lineWidth = Math.max(3, font * 0.15);
+  c.strokeStyle = 'rgba(12, 12, 12, 0.85)';
+  c.strokeText(text, x, y);
+  c.fillStyle = fill;
+  c.fillText(text, x, y);
+}
+
+/** Bold white capitals, the word being said in black on a gold box. */
+function drawPillWords(c: Ctx, rect: Rect, words: string[], said: number, offsetX: number, accent: string) {
+  let font = Math.round(rect.h * 0.42);
+  let widths: number[] = [];
+  const measure = () => {
+    c.font = `800 ${font}px ${FONT_STACK}`;
+    widths = words.map((word) => c.measureText(word).width);
+    return widths.reduce((a, b) => a + b, 0) + font * 0.42 * (words.length - 1); // wide gaps: the box needs room
+  };
+  let textW = measure();
+  while (textW > rect.w * 0.92 && font > rect.h * 0.22) {
+    font -= 2;
+    textW = measure();
+  }
+  const middle = rect.y + rect.h / 2;
+  const baseline = middle + font * 0.04;
+  let x = rect.x + (rect.w - textW) / 2 + offsetX;
+  words.forEach((word, k) => {
+    if (k === said) {
+      const pad = font * 0.2;
+      const boxH = font * 1.32;
+      roundRect(c, x - pad, middle - boxH / 2, widths[k] + pad * 2, boxH, font * 0.26);
+      c.fillStyle = accent;
+      c.fill();
+      c.fillStyle = '#141414';
+      c.fillText(word, x, baseline);
+    } else {
+      edgedText(c, word, x, baseline, font, '#ffffff');
+    }
+    x += widths[k] + font * 0.42;
+  });
+}
+
+/** Where a phrase breaks into two lines: as even as possible. One line when it is short. */
+export function phraseBreak(widths: number[], space: number, maxW: number): number {
+  const width = (from: number, to: number) => widths.slice(from, to).reduce((a, b) => a + b, 0) + space * Math.max(0, to - from - 1);
+  if (width(0, widths.length) <= maxW * 0.75) return widths.length;
+  let best = 1;
+  for (let i = 1; i < widths.length; i += 1) {
+    if (Math.max(width(0, i), width(i, widths.length)) < Math.max(width(0, best), width(best, widths.length))) best = i;
+  }
+  return best;
+}
+
+/** A whole phrase on two lines: said words white, the word being said gold, the rest dimmer until its turn. */
+function drawPhraseWords(c: Ctx, rect: Rect, words: string[], said: number, offsetX: number, accent: string) {
+  const maxW = rect.w * 0.96;
+  let font = Math.round(rect.h * 0.37);
+  let widths: number[] = [];
+  let space = 0;
+  let split = words.length;
+  const widest = () => {
+    c.font = `800 ${font}px ${FONT_STACK}`;
+    widths = words.map((word) => c.measureText(word).width);
+    space = c.measureText(' ').width;
+    split = phraseBreak(widths, space, maxW);
+    const line = (from: number, to: number) => widths.slice(from, to).reduce((a, b) => a + b, 0) + space * Math.max(0, to - from - 1);
+    return Math.max(line(0, split), line(split, words.length));
+  };
+  while (widest() > maxW && font > rect.h * 0.2) font -= 2;
+  const lines = split < words.length ? [[0, split], [split, words.length]] : [[0, words.length]];
+  const lineH = font * 1.3;
+  const middle = rect.y + rect.h / 2;
+  // A soft dark band behind the words only: the picture stays visible.
+  const reach = (lineH * lines.length) / 2 + font * 0.8;
+  const band = c.createLinearGradient(0, middle - reach, 0, middle + reach);
+  band.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  band.addColorStop(0.3, 'rgba(0, 0, 0, 0.5)');
+  band.addColorStop(0.7, 'rgba(0, 0, 0, 0.5)');
+  band.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  c.fillStyle = band;
+  c.fillRect(offsetX, middle - reach, c.canvas.width, reach * 2);
+  lines.forEach(([from, to], row) => {
+    const lineW = widths.slice(from, to).reduce((a, b) => a + b, 0) + space * (to - from - 1);
+    let x = rect.x + (rect.w - lineW) / 2 + offsetX;
+    const y = middle + (row - (lines.length - 1) / 2) * lineH + font * 0.04;
+    for (let k = from; k < to; k += 1) {
+      edgedText(c, words[k], x, y, font, k === said ? accent : k < said ? '#ffffff' : '#a9a9a9');
+      x += widths[k] + space;
+    }
+  });
+}
+
+/** Draw `source` to cover the box, `mul` times larger than a plain cover, placed by anchor (0 = left/top). */
+function drawCovered(ctx: CanvasRenderingContext2D, source: HTMLImageElement | HTMLVideoElement, x: number, y: number, w: number, h: number, mul: number, anchorX: number, anchorY: number) {
+  const { w: sw, h: sh } = mediaSize(source);
+  if (!sw || !sh) return;
+  const scale = Math.max(w / sw, h / sh) * mul;
+  const dw = sw * scale;
+  const dh = sh * scale;
+  ctx.drawImage(source, x + (w - dw) * anchorX, y + (h - dh) * anchorY, dw, dh);
+}
+
+const easeInOutSine = (t: number) => 0.5 - Math.cos(Math.PI * t) / 2;
+
+/** The beat's photo / clip inside its frame, with a slow push-in or its reuse effect (p = 0…1 through the scene). */
 export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame, p: number, zoom: number, offsetX: number, punch = 0) {
   const source = frame.clip ? frame.clip.video : frame.photo;
   if (!source) return;
   const { w: sw, h: sh } = mediaSize(source);
   if (!sw || !sh) return;
-  const scale = Math.max(frame.w / sw, frame.h / sh) * (1 + zoom * 1.6 * easeOutCubic(clamp01(p)) + punch);
-  const dw = sw * scale;
-  const dh = sh * scale;
   const x = frame.x + offsetX;
+  const ease = easeOutCubic(clamp01(p));
   ctx.save();
   roundRect(ctx as Ctx, x, frame.y, frame.w, frame.h, frame.r);
   ctx.clip();
   // Photos anchor toward the top (faces); footage stays centred.
-  ctx.drawImage(source, x + (frame.w - dw) / 2, frame.y + (frame.h - dh) * (frame.clip ? 0.5 : 0.3), dw, dh);
+  const anchorY = frame.clip ? 0.5 : 0.3;
+  if (frame.effect === 'split' && frame.second) {
+    // Two of the story's pictures side by side, sliding in from opposite sides, then drifting.
+    const gap = Math.max(4, Math.round(frame.w * 0.012));
+    const half = (frame.w - gap) / 2;
+    const enter = easeOutCubic(clamp01(p / 0.12));
+    ctx.fillStyle = '#0b0b0b';
+    ctx.fillRect(x, frame.y, frame.w, frame.h);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, frame.y, half, frame.h);
+    ctx.clip();
+    drawCovered(ctx, source, x - (1 - enter) * half * 0.3, frame.y, half, frame.h, 1.04 + zoom * 1.2 * ease, 0.5, anchorY);
+    ctx.restore();
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x + half + gap, frame.y, half, frame.h);
+    ctx.clip();
+    drawCovered(ctx, frame.second, x + half + gap + (1 - enter) * half * 0.3, frame.y, half, frame.h, 1.04 + zoom * 1.2 * (1 - ease), 0.5, 0.3);
+    ctx.restore();
+  } else if (frame.effect === 'detail') {
+    // A tight crop of another part of the picture, pushing in.
+    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1.7 * (1 + zoom * 1.2 * ease), frame.focus ?? 0.5, frame.clip ? 0.5 : 0.35);
+  } else if (frame.effect === 'pan') {
+    // A slow pan across the picture, from one side to the other.
+    const from = frame.focus ?? 0.25;
+    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1.4, from + (1 - 2 * from) * easeInOutSine(clamp01(p)), frame.clip ? 0.5 : 0.35);
+  } else {
+    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1 + zoom * 1.6 * ease + punch, 0.5, anchorY);
+  }
   if (frame.shade !== undefined) {
     // The news card's shade: clear at the top, darkest behind the label row and heading at its foot.
     const from = frame.h * frame.shade;
@@ -640,6 +941,13 @@ function renderCta(options: CardOptions, width: number, height: number, close?: 
   const ctx = canvas.getContext('2d') as Ctx;
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
+  // The story's photo, blurred and darkened, behind the question (owner, Dec 25: pictures "in every
+  // card or area"; the closing slide was plain black). Dark enough that the question reads first.
+  if (options.photo) {
+    drawBlurredCover(ctx, options.photo, width, height);
+    ctx.fillStyle = 'rgba(6, 6, 6, 0.76)';
+    ctx.fillRect(0, 0, width, height);
+  }
   const glow = ctx.createRadialGradient(width * 0.5, height * 0.42, 0, width * 0.5, height * 0.42, width * 0.7);
   glow.addColorStop(0, 'rgba(243, 196, 87, 0.1)');
   glow.addColorStop(1, 'rgba(243, 196, 87, 0)');
@@ -729,27 +1037,29 @@ function heroSubRect(options: CardOptions, width: number, height: number): Rect 
 // Build the full scene list. No beats → a single hero scene.
 // beatPhotos supplies a per-beat image OR news clip (index-aligned to the beats); each beat falls
 // back to the card's main photo, then to the brand background, so a partial list still works.
-export function buildScenes(options: CardOptions, beats: string[], beatPhotos: BeatMedia[] = [], close?: string, heroCaptions = false): VideoScene[] {
+export function buildScenes(options: CardOptions, beats: string[], beatPhotos: BeatMedia[] = [], close?: string, heroCaptions = false, openerClip: BeatClip | null = null): VideoScene[] {
   const { width, height } = formatSizes[options.format];
   const hero = makeCanvas(width, height);
-  drawCard(hero, { ...options, brandMarks: false }); // the video's one logo is drawn on top
+  const heroOptions = { ...options, brandMarks: false }; // the video's one logo is drawn on top
+  drawCard(hero, heroOptions);
+  const opener: Opener | undefined = options.photo ? { options: heroOptions, clip: openerClip } : undefined;
 
   const clean = beats.map((beat) => beat.trim()).filter(Boolean).slice(0, 6);
   if (clean.length === 0) {
-    return [{ bitmap: hero, durationMs: 7000, kind: 'hero', subRect: heroCaptions ? heroSubRect(options, width, height) : undefined }];
+    return [{ bitmap: hero, durationMs: 7000, kind: 'hero', opener, captionLook: options.captionLook, subRect: heroCaptions ? heroSubRect(options, width, height) : undefined }];
   }
 
-  const scenes: VideoScene[] = [{ bitmap: hero, durationMs: 3500, kind: 'hero', subRect: heroCaptions ? heroSubRect(options, width, height) : undefined }];
-  // A beat with no media of its own may show the card's main photo ONCE; after that it is a text
-  // slide over the blurred main photo. (Before Dec 2026 every such beat re-used the main photo, so
-  // one picture could fill four slides of the same video.)
-  let mainPhotoUsed = false;
+  const scenes: VideoScene[] = [{ bitmap: hero, durationMs: 3500, kind: 'hero', opener, subRect: heroCaptions ? heroSubRect(options, width, height) : undefined }];
+  // A beat with no media of its own may show the card's main photo ONCE; after that it shows the story's
+  // pictures again with an effect (planBeats), and is text only when the video has no picture at all.
+  // (Before Dec 2026 every such beat re-used the main photo as it was, so one picture could fill four
+  // slides; then they became text slides, which the owner didn't want either.)
+  const plans = planBeats(beatPhotos, clean.length, options.photo ?? null);
   clean.map(parseBeat).forEach((beat, index) => {
-    const own = beatPhotos[index] ?? null;
-    const allowMain = !own && !mainPhotoUsed;
-    if (allowMain) mainPhotoUsed = true;
-    scenes.push(renderBeat(options, beat, index, clean.length, own, width, height, allowMain));
+    const plan = plans[index];
+    const media = plan.kind === 'own' ? beatPhotos[index] ?? null : plan.kind === 'reuse' ? plan.reuse : null;
+    scenes.push(renderBeat(options, beat, index, clean.length, media, width, height, plan.kind === 'main'));
   });
   scenes.push({ bitmap: renderCta(options, width, height, close), durationMs: 2600, kind: 'cta' });
-  return scenes;
+  return scenes.map((scene) => ({ ...scene, captionLook: options.captionLook }));
 }

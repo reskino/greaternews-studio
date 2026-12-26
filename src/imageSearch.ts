@@ -1,3 +1,24 @@
+import { PROXY, proxyFetch, proxyUrl } from './proxy';
+
+/** A Wikimedia API answer, asked for again while their servers are busy. A busy search replies 200 with an
+ *  `error` inside; that read as "no such photo", and the video lost a free licensed picture. */
+export async function wikimedia<T>(url: string, tries = 3, pauseMs = 2500): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    // A stalled request must never hang a render (2026-11-26: one lookup froze the whole run).
+    const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    let problem = `HTTP ${response.status}`;
+    if (response.ok) {
+      const data = (await response.json()) as T & { error?: { code?: string } };
+      if (!data.error) return data;
+      problem = `Wikimedia: ${data.error.code ?? 'error'}`;
+    } else if (response.status !== 429 && response.status < 500) {
+      throw new Error(problem);
+    }
+    if (attempt >= tries) throw new Error(problem);
+    await new Promise((resolve) => setTimeout(resolve, pauseMs * attempt));
+  }
+}
+
 export type ImageResult = {
   id: string;
   title: string;
@@ -349,12 +370,7 @@ export async function searchWikipediaImages(query: string, opts: { topOnly?: boo
     origin: '*',
   });
 
-  const searchResponse = await fetch(`https://en.wikipedia.org/w/api.php?${searchParams.toString()}`);
-  if (!searchResponse.ok) {
-    throw new Error(`HTTP ${searchResponse.status}`);
-  }
-
-  const searchData = (await searchResponse.json()) as { query?: { pages?: Record<string, WikiSearchPage> } };
+  const searchData = await wikimedia<{ query?: { pages?: Record<string, WikiSearchPage> } }>(`https://en.wikipedia.org/w/api.php?${searchParams.toString()}`);
   const ranked = byRank(Object.values(searchData.query?.pages ?? {}));
   const pages = (opts.topOnly ? ranked.slice(0, 1).filter((page) => articleNamedByQuery(page.title ?? '', query)) : ranked)
     .filter((page) => page.pageimage && page.title);
@@ -374,14 +390,9 @@ export async function searchWikipediaImages(query: string, opts: { topOnly?: boo
     origin: '*',
   });
 
-  const licenseResponse = await fetch(`https://commons.wikimedia.org/w/api.php?${licenseParams.toString()}`);
-  if (!licenseResponse.ok) {
-    throw new Error(`HTTP ${licenseResponse.status}`);
-  }
-
-  const licenseData = (await licenseResponse.json()) as {
+  const licenseData = await wikimedia<{
     query?: { pages?: Record<string, CommonsFilePage>; normalized?: Array<{ from: string; to: string }> };
-  };
+  }>(`https://commons.wikimedia.org/w/api.php?${licenseParams.toString()}`);
 
   // Re-impose the search rank: this response is keyed by Commons page id, not in our order.
   const pageByTitle = new Map(Object.values(licenseData.query?.pages ?? {}).map((page) => [page.title ?? '', page]));
@@ -516,12 +527,7 @@ export async function searchCommons(query: string): Promise<ImageResult[]> {
     origin: '*',
   });
 
-  const response = await fetch(`https://commons.wikimedia.org/w/api.php?${params.toString()}`);
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-
-  const data = (await response.json()) as { query?: { pages?: Record<string, CommonsPage> } };
+  const data = await wikimedia<{ query?: { pages?: Record<string, CommonsPage> } }>(`https://commons.wikimedia.org/w/api.php?${params.toString()}`);
   const pages = byRank(Object.values(data.query?.pages ?? {}));
 
   return pages.flatMap((page) => {
@@ -635,21 +641,23 @@ type SerperImage = {
   link?: string;
 };
 
-// Broad web image search via Serper.dev (real Google Images). Serper is CORS-enabled, so it
-// runs directly from the browser — no project/CSE/enable setup like Google's own API. Returns
-// [] when unconfigured. Results are general web images (usually copyrighted), so they're
+// Broad web image search via Serper.dev (real Google Images). The live studio asks its worker, which
+// holds the key; the PC's own build has a key of its own and asks Serper directly. Returns [] when
+// unconfigured. Results are general web images (usually copyrighted), so they're
 // labelled "verify rights" and credited to their source domain. gl=gh biases to Ghana.
 export async function searchSerperImages(query: string): Promise<ImageResult[]> {
+  let response = PROXY ? await proxyFetch(proxyUrl('images', { q: query })).catch(() => null) : null;
   const key = import.meta.env.VITE_SERPER_API_KEY;
-  if (!key) {
+  if (!response?.ok && key) {
+    response = await fetch('https://google.serper.dev/images', {
+      method: 'POST',
+      headers: { 'X-API-KEY': key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ q: query, num: 10, gl: 'gh' }),
+    });
+  }
+  if (!response) {
     return [];
   }
-
-  const response = await fetch('https://google.serper.dev/images', {
-    method: 'POST',
-    headers: { 'X-API-KEY': key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ q: query, num: 10, gl: 'gh' }),
-  });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
   }

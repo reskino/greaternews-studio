@@ -45,7 +45,7 @@ ALLOWED_ORIGINS = {"https://reskino.github.io"}  # the live studio (GitHub Pages
 DEFAULT_GOOGLE_VOICE = "en-GB-Neural2-B"
 DEFAULT_ELEVEN_VOICE = "cjVigY5qzO86Huf0OWal"  # ElevenLabs "Eric" — premade, usable on the free tier
 DEFAULT_GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english"  # Groq Orpheus TTS (needs one-time terms acceptance)
-DEFAULT_GROQ_TTS_VOICE = "austin"  # valid Orpheus voices: autumn diana hannah austin daniel troy
+DEFAULT_GROQ_TTS_VOICE = "hannah"  # valid Orpheus voices: autumn diana hannah austin daniel troy
 
 # System prompt for drafting the video script: a short on-screen caption + a fuller spoken sentence
 # + a photo subject, per beat.
@@ -413,7 +413,10 @@ def judge_stock(query, line, candidates, what="Clips"):
 STOCK_LOOK_SYSTEM = """You check one stock picture for one slide of a short news video before it is used.
 You get the story's headline, what the slide should show, the narrator's line, and the picture (a photo,
 or two frames of a video clip). Say ok only when the picture LITERALLY shows the slide's subject and
-nothing in it misleads. Refuse anything from another country than the story's: banknotes or coins of
+nothing in it misleads. The subject is what counts: never refuse for things viewers don't care about,
+such as the time of day, the weather, how many there are, the camera angle, a ship's flag or name, or
+scenery that might be elsewhere (a port, a road, the sea) - except snow in an African story, which is
+always wrong. Refuse anything from another country than the story's: banknotes or coins of
 another currency (US dollars for a Ghana cedi story), a foreign flag, uniform, police car, number plate,
 street sign or writing. Refuse a picture whose main subject is an identifiable stranger (a clear face in
 focus): viewers take them for the people in the story, and the editor rejects stock photos of random
@@ -819,7 +822,9 @@ slides: pick something visibly DIFFERENT from all of them, so the slides don't r
 - photo: up to 2 subjects for a FREE-LICENCE photo search (Wikimedia Commons, Wikipedia, Openverse): a
   specific named person, building, institution, place or landmark in THIS story, made unambiguous
   ('High Court of Ghana Accra', 'Ghana Cocoa Board headquarters Accra', 'Volodymyr Zelensky'). Never
-  victims, relatives or private individuals. [] when nothing named fits.
+  victims, relatives or private individuals, and never a militant, armed or criminal group itself (its
+  pictures show fighters, flags or emblems): name the authority, institution or place instead
+  ('Khyber Pakhtunkhwa Police', 'Peshawar'). [] when nothing named fits.
 - broll: 3 generic subjects for STOCK video and photo libraries (2-4 plain English words, main subject
   first) that literally show what the line is about: 'judge gavel courtroom', 'cocoa beans drying',
   'road construction asphalt', 'hospital corridor', 'oil tanker sea'. Nothing a viewer would take for

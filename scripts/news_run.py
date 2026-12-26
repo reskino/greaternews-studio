@@ -19,6 +19,7 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 import traceback
@@ -108,6 +109,11 @@ def research(label, slot):
     template = open(os.path.join(ROOT, "scripts", "news_run_prompt.md"), encoding="utf-8").read()
     rules = SLOT_RULES[slot].replace("{LABEL}", label).replace("{TODAY}", date.today().isoformat())
     prompt = template.replace("{SLOT_RULES}", rules).replace("{LABEL}", label)
+    try:   # what viewers watched lately, so story choice and hooks learn from it
+        from scoreboard import audience_note
+        prompt = (prompt + "\n\n" + audience_note()).rstrip()
+    except Exception as e:
+        log(f"audience note: skipped ({e})")
     paths = {k: os.path.join(CONTENT, f"{k}_{label}.json") for k in ("cards", "queue")}
     pack_path = os.path.join(CONTENT, f"greaternews_{label}.md")
     out = ""
@@ -207,7 +213,7 @@ def render(label):
                 break
             time.sleep(0.5)
     try:
-        return run([PY, os.path.join(ROOT, "scripts", "render_assets.py"), label], timeout=1800)
+        return run([PY, os.path.join(ROOT, "scripts", "render_assets.py"), label], timeout=3300)   # longer than its own limit
     finally:
         if resolver:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(resolver.pid)], capture_output=True)
@@ -351,6 +357,27 @@ def music_edition_notes(label, notes):
                          "so it posts with read-along captions over music instead of as a photo.")
 
 
+def calm_headlines(label):
+    """No Facebook post opens with a line of capitals (groq_blueprint.sentence_case has the reason), whoever
+    wrote the pack. A headline already in normal case is left as it is."""
+    from groq_blueprint import normal_first_line
+    p = os.path.join(CONTENT, f"queue_{label}.json")
+    try:
+        queue = json.load(open(p, encoding="utf-8"))
+        cards = json.load(open(os.path.join(CONTENT, f"cards_{label}.json"), encoding="utf-8")).get("cards") or []
+    except (OSError, ValueError):
+        return
+    names = " ".join(str(x) for c in cards for x in (c.get("headline"), c.get("subline"), *(c.get("narration") or [])) if x)
+    changed = False
+    for it in queue.get("items", []):
+        if it.get("platform") == "facebook" and it.get("status", "pending") == "pending" and it.get("text"):
+            text = normal_first_line(it["text"], names)
+            changed = changed or text != it["text"]
+            it["text"] = text
+    if changed:
+        json.dump(queue, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+
 def add_footage_credits(label, notes):
     """Write the footage credits a licence requires into each pending Facebook post, under its sources."""
     p = os.path.join(CONTENT, f"queue_{label}.json")
@@ -374,13 +401,15 @@ def add_footage_credits(label, notes):
         if footage_line and "🎥 Footage:" not in text:
             add.append(footage_line)
         photos = photo_credits(label, it)
-        photos_line = "📷 Photos: " + "; ".join(photos) if photos else ""
-        old_photos = [ln for ln in text.split("\n") if ln.startswith("📷 Photos:")]
+        # "in the video": the card credits its own photo on the image (the editor read a bare "Photos:" line
+        # as contradicting the card's credit, Dec 25).
+        photos_line = "📷 Photos in the video: " + "; ".join(photos) if photos else ""
+        old_photos = [ln for ln in text.split("\n") if ln.startswith("📷 Photos")]
         if old_photos and old_photos != [photos_line]:   # re-rendered since: credit what the slides show now
-            text = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📷 Photos:"))
+            text = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📷 Photos"))
             it["text"] = text
             changed = True
-        if photos_line and "📷 Photos:" not in text:
+        if photos_line and "📷 Photos" not in text:
             add.append(photos_line)
         music = music_credit(label, it)
         if music and "🎵 Music:" not in text:
@@ -474,11 +503,13 @@ def copyright_watch(label, notes, problems, wait_minutes=8):
                      "Reel(s) with licensed news footage.")
 
 
-# Two anchors, like a TV newsroom: a male and a female Groq (Orpheus) voice take turns. secrets.json
-# groq.anchor_voices can change the pair. Morning runs open with the first, evening runs with the second,
-# so each voice reads three videos a day and their views can be compared (voice_stats).
-ANCHORS = ("austin", "hannah")
-PUBLIC_SINCE = "2026-12-24"   # the publishing app went Live: older posts were invisible, so don't count them
+# The female voice reads every video (owner, Dec 26: "the male voice should be out"). To try a second voice again
+# on one of a run's three videos, name both in secrets.json: groq.anchor_voices = ["hannah", "<other>"].
+ANCHORS = ("hannah",)
+# The lead look is the Dec 25 Pope Leo Reel's, the best video since the page went public (252 views in its
+# first three hours): the classic opener and the picture edge to edge across the top of each slide.
+LEAD_STYLE, OTHER_STYLES = "classic", ("immersive", "band")
+LEAD_LAYOUT, TEST_LAYOUTS = "full", ("framed", "stacked")
 
 
 def anchor_voices():
@@ -486,78 +517,57 @@ def anchor_voices():
         pair = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8")).get("groq", {}).get("anchor_voices")
     except (OSError, ValueError):
         pair = None
-    return list(pair)[:2] if pair and len(pair) >= 2 else list(ANCHORS)
+    return list(pair)[:2] if isinstance(pair, list) and pair else list(ANCHORS)
+
+
+def video_plan(slot, count, day):
+    """Voice, slide layout and card style for a run's videos, in posting order. The lead story gets the lead
+    look and voice; of the next two, one tests the second voice (when there is one) and the other a different slide
+    layout, never both in one video, so the scoreboard can tell which of them moves the views. Morning and evening
+    swap the two tests, so neither is tied to one posting time."""
+    voices = anchor_voices()
+    lead, second = voices[0], voices[-1]
+    turn = day.toordinal() + (slot != "morning")
+    voice_test, layout_test = (1, 2) if slot == "morning" else (2, 1)
+    # Caption designs (owner, Dec 26: "we can mix A and B, once a while we bring C"). The panel and the gold box
+    # swap places every run, the lead story included, so they can be compared on equal terms; the whole phrase
+    # takes the third video once every two days, mornings and evenings in turn.
+    captions = ["panel", "pill", "panel"] if turn % 2 == 0 else ["pill", "panel", "pill"]
+    if day.toordinal() % 4 == (0 if slot == "morning" else 2):
+        captions[2] = "phrase"
+    plan = []
+    for i in range(count):
+        pos = i % 3
+        plan.append({
+            "voiceName": second if pos == voice_test else lead,
+            "videoLayout": TEST_LAYOUTS[turn % 2] if pos == layout_test else LEAD_LAYOUT,
+            "cardStyle": LEAD_STYLE if pos == 0 else OTHER_STYLES[(turn + pos) % 2],
+            "captionLook": captions[pos],
+        })
+    return plan
 
 
 def assign_voices(label, slot, notes):
-    """Give each narrated video an anchor before rendering, alternating within the run. A card that
-    already names a voice keeps it (and still counts in the alternation)."""
+    """Give each narrated video its voice and look before rendering. They are written into the cards file, so
+    a video the supervisor re-makes on its own keeps them (alone in the list, it used to get the first
+    card's look from the app's rotation). A card that already names a voice or look keeps it."""
     p = os.path.join(CONTENT, f"cards_{label}.json")
     try:
         spec = json.load(open(p, encoding="utf-8"))
     except (OSError, ValueError):
         return
-    voices, turn, picks, changed = anchor_voices(), (0 if slot == "morning" else 1), [], False
-    for c in spec.get("cards", []):
-        if c.get("voice") != "groq" or not c.get("narration"):
-            continue
-        if not c.get("voiceName"):
-            c["voiceName"] = voices[turn % 2]
-            changed = True
-        picks.append(c["voiceName"])
-        turn += 1
+    videos = [c for c in spec.get("cards", []) if c.get("voice") == "groq" and c.get("narration")]
+    changed = False
+    for c, plan in zip(videos, video_plan(slot, len(videos), date.fromisoformat(label[:10]))):
+        for key, value in plan.items():
+            if not c.get(key):
+                c[key] = value
+                changed = True
     if changed:
         with open(p, "w", encoding="utf-8", newline="\n") as h:
             json.dump(spec, h, indent=2, ensure_ascii=False)
-    if picks:
-        notes.append("Voices: " + ", ".join(picks))
-
-
-def voice_stats(notes, days=7):
-    """Average views per voice for the last week's public videos, so the better voice shows itself."""
-    try:
-        secrets = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))
-        tok = secrets["facebook"]["page_token"]
-    except (OSError, ValueError, KeyError):
-        return
-    views = {}
-    for back in range(0, days + 1):
-        day = (date.today() - timedelta(days=back)).isoformat()
-        if day < PUBLIC_SINCE:
-            break
-        for label in (day, f"{day}-pm"):
-            try:
-                cards = json.load(open(os.path.join(CONTENT, f"cards_{label}.json"), encoding="utf-8")).get("cards", [])
-            except (OSError, ValueError):
-                continue
-            # Only videos that record their voice (assign_voices, from Dec 24 evening): older cards used
-            # whatever the default was then, so guessing would credit the wrong voice.
-            voice_of = {c.get("slug"): c["voiceName"] for c in cards if c.get("voiceName")}
-            for it in queue_items(label):
-                if it.get("platform") != "facebook" or not it.get("video") or not it.get("postId") \
-                        or it.get("status") not in ("scheduled", "posted"):
-                    continue
-                when = it.get("scheduledFor") or it.get("postedAt") or ""
-                if when and when[:16] > datetime.now(timezone.utc).isoformat()[:16]:
-                    continue   # not live yet
-                slug = os.path.basename(it["video"]).rsplit("_9x16", 1)[0]
-                try:
-                    n = requests.get(f"https://graph.facebook.com/v21.0/{it['postId']}", timeout=30,
-                                     params={"access_token": tok, "fields": "views"}).json().get("views")
-                except requests.RequestException:
-                    n = None
-                try:
-                    report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"),
-                                            encoding="utf-8"))
-                except (OSError, ValueError):
-                    report = {}
-                who = ("music only" if report.get("edition") == "music"
-                       else "backup voice (Kokoro)" if report.get("backupVoice") else voice_of.get(slug))
-                if isinstance(n, int) and who:
-                    views.setdefault(who, []).append(n)
-    if views:
-        notes.append(f"Voices, last {days} days (views per video): " + " · ".join(
-            f"{v} {sum(ns) / len(ns):.0f} avg over {len(ns)}" for v, ns in sorted(views.items())))
+    if videos:
+        notes.append("Voices: " + ", ".join(c["voiceName"] for c in videos))
 
 
 PUBLIC_CONTROL_REEL = "1605362597907956"   # posted by hand in July 2026 and known to be public
@@ -738,6 +748,15 @@ def main():
     keep_awake(True)
     problems, notes = [], []
     log(f"===== news run ({a.slot}, {label}) started =====")
+    try:
+        from pc_health import memory_warning
+        low_memory = memory_warning()
+    except Exception as e:   # a health check must never stop a run
+        low_memory = ""
+        log(f"memory check skipped ({str(e)[:80]})")
+    if low_memory:
+        log(low_memory)
+        problems.append(low_memory)
     scheduled = now.replace(hour=slot["at"][0], minute=slot["at"][1], second=0, microsecond=0)
     if now > scheduled + timedelta(minutes=30):
         notes.append(f"Started late at {now:%H:%M} (the PC was off or asleep at {scheduled:%H:%M}) — posts are scheduled from now.")
@@ -782,7 +801,7 @@ def main():
         if cards and media_ready(label):
             notes.append("Cards/videos were already rendered.")
         elif cards:
-            assign_voices(label, a.slot, notes)   # male and female anchors take turns
+            assign_voices(label, a.slot, notes)   # and each video's look
             try:   # real footage of the stories, where a newsroom licenses it for reuse (3News, CC BY)
                 import news_footage
                 notes.extend(news_footage.add_to_cards(label, log=log))
@@ -798,6 +817,7 @@ def main():
             notes.append("No new stories cleared the verification bar.")
         fallback_to_images(label, notes)
         music_edition_notes(label, notes)
+        calm_headlines(label)
         add_footage_credits(label, notes)   # licence credits in the text; none on the video
         # The duty editor checks every post before anything is scheduled: real photo, files, sound,
         # complete text, card and caption agree, no repeats — then Claude looks at each card. What it
@@ -844,7 +864,11 @@ def main():
     # catch-up then won't research or post again. A failed research leaves it open for a retry.
     public_check(problems, notes)
     if a.slot == "morning":
-        voice_stats(notes)
+        try:
+            from scoreboard import report_lines
+            notes.extend(report_lines())
+        except Exception as e:
+            log(f"audience report: skipped ({e})")
     return finish(a, label, items, problems, notes, dd, mark_done=ok, sup=sup)
 
 
@@ -862,9 +886,26 @@ def _pack_stories(label):
     return stories
 
 
-def whatsapp_texts(label, items):
-    """WhatsApp-ready text for every story that was scheduled (not held), with the page link added,
-    so the editor can copy each one from Telegram into WhatsApp Status or groups."""
+def share_copy(video):
+    """A 720p copy of a finished video, about 10 MB, so it fits WhatsApp (16 MB) and Telegram. None = no copy."""
+    source = os.path.join(CONTENT, video or "")
+    if not video or not os.path.isfile(source):
+        return None
+    out = os.path.join(tempfile.gettempdir(), "greaternews-" + os.path.basename(source))
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", source, "-vf", "scale=720:-2", "-c:v", "libx264", "-preset", "fast",
+                        "-crf", "27", "-maxrate", "1800k", "-bufsize", "3600k", "-c:a", "aac", "-b:a", "96k",
+                        "-movflags", "+faststart", out], check=True, timeout=300, stdin=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"share copy of {os.path.basename(source)}: failed ({str(e)[:120]})")
+        return None
+    return out
+
+
+def whatsapp_packs(label, items):
+    """[(WhatsApp-ready text, the story's video or None)] for every story that was scheduled (not held), with
+    the page link added, so the editor can send each one from Telegram to WhatsApp Status, groups or TikTok."""
     import supervisor
     try:
         page_id = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))["facebook"]["page_id"]
@@ -884,7 +925,11 @@ def whatsapp_texts(label, items):
             wa = "\n".join(paras[:2]) + "\nFollow GreaterNews for more 📲"
         if page_link:
             wa = wa.rstrip() + f"\n👉 {page_link}"
-        out.append(wa)
+        if item.get("video"):   # the video's licences ask for these credits wherever it's shared
+            credits = [ln for ln in item.get("text", "").splitlines()
+                       if ln.startswith(("🎥 Footage:", "📷 Photos in the video:", "🎵 Music:"))]
+            wa = "\n".join([wa.rstrip(), *credits])
+        out.append((wa, item.get("video")))
     return out
 
 
@@ -910,11 +955,14 @@ def finish(a, label, items, problems, notes, dd, mark_done, sup=None):
         if dd and dd.get("ok"):
             body.append("")
             body.append(f"Deep Dive: {dd.get('title')} ({dd.get('duration', 0):.0f}s) — "
-                        + (f"goes live {when_local(dd.get('scheduledFor'))} GMT" if dd.get("scheduledFor") else "built, not posted"))
+                        + (f"goes live {when_local(dd.get('scheduledFor'))} GMT" + (" as a Reel" if dd.get("reel") else "")
+                           if dd.get("scheduledFor") else "built, not posted"))
             if dd.get("caption"):
                 body.append(f"  “{dd['caption'][:160]}”")
             if dd.get("voice"):
                 body.append(f"  Voice: {dd['voice']}.")
+            if dd.get("repaired"):
+                body.append(f"  The supervisor had {dd['repaired']} picture(s) replaced and the video built again.")
             body += [f"  • {n}" for n in (dd.get("notes") or [])[:4]]   # the supervisor's warnings (not holds)
         if problems:
             body.append("")
@@ -930,16 +978,24 @@ def finish(a, label, items, problems, notes, dd, mark_done, sup=None):
         log(title + "\n" + text)
         sent = notify(title, text)
         log(f"report sent: {sent}")
-        try:   # one Telegram message per story: long-press, copy, paste into WhatsApp
-            from notify import _secrets as notify_secrets, send_telegram
+        try:   # one Telegram message per story: the video to forward, with its text to copy
+            from notify import _secrets as notify_secrets, send_telegram, send_telegram_video
             tg = notify_secrets().get("telegram")
-            texts = whatsapp_texts(label, items)
-            for n, wa in enumerate(texts, 1):
-                send_telegram(f"📲 WhatsApp {n}/{len(texts)} — copy and share", wa, tg)
-            if texts:
-                log(f"whatsapp texts sent to Telegram: {len(texts)}")
+            packs = whatsapp_packs(label, items)
+            with_video = 0
+            for n, (wa, video) in enumerate(packs, 1):
+                heading = f"📲 WhatsApp / TikTok {n}/{len(packs)}: share the video, copy the text"
+                small = share_copy(video)
+                if small and send_telegram_video(heading, wa, small, tg) is True:
+                    with_video += 1
+                else:
+                    send_telegram(f"📲 WhatsApp {n}/{len(packs)} — copy and share", wa, tg)
+                if small:
+                    os.remove(small)
+            if packs:
+                log(f"whatsapp packs sent to Telegram: {len(packs)} ({with_video} with the video)")
         except Exception as e:   # never let this break the run
-            log(f"whatsapp texts: skipped ({e})")
+            log(f"whatsapp packs: skipped ({e})")
         if mark_done:
             os.makedirs(RUNS, exist_ok=True)
             with open(done_marker(label), "w", encoding="utf-8") as h:

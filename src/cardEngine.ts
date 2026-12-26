@@ -10,11 +10,23 @@ export type CardStyle = 'classic' | 'immersive' | 'band';
 export type BeatLayout = 'framed' | 'full' | 'stacked';
 export const CARD_STYLES: CardStyle[] = ['classic', 'immersive', 'band'];
 export const BEAT_LAYOUTS: BeatLayout[] = ['framed', 'full', 'stacked'];
+/**
+ * How a video's live captions look. The owner (Dec 26) wants them to take turns, so videos don't all look the
+ * same: panel (white on a dark panel, the spoken word gold) and pill (a gold box on the spoken word) share
+ * the videos, phrase (a whole phrase on two lines that lights up as it is said) comes now and then.
+ */
+export type CaptionLook = 'panel' | 'pill' | 'phrase';
+export const CAPTION_LOOKS: CaptionLook[] = ['panel', 'pill', 'phrase'];
+
+/** A picture (or the current frame of a clip) for the photo area, with a zoom about its upper middle. */
+export type PhotoView = { source: CanvasImageSource; width: number; height: number; zoom: number; anchorY?: number }; // anchorY: 0 keeps the top edge, 0.5 the middle
 
 export type CardOptions = {
   template: CardTemplate;
   format: CardFormat;
   photo: HTMLImageElement | null;
+  /** The video's opener only: what the photo area shows at this moment (videoScenes.openerView). */
+  photoView?: PhotoView;
   logo: HTMLImageElement | null;
   headline: string;
   subline: string;
@@ -42,6 +54,8 @@ export type CardOptions = {
   style?: CardStyle;
   // Videos only: how the story slides place their photo / footage (videoScenes.ts). Missing = framed.
   beatLayout?: BeatLayout;
+  // Videos only: the live captions' design. Missing = panel.
+  captionLook?: CaptionLook;
 };
 
 /**
@@ -49,7 +63,7 @@ export type CardOptions = {
  * the run plus a number from the run label (a date like 2026-12-24-pm, or any other label).
  * The card style and the slide layout step at different rates, so the combinations vary too.
  */
-export function rotationFor(label: string, index: number): { style: CardStyle; beatLayout: BeatLayout } {
+export function rotationFor(label: string, index: number): { style: CardStyle; beatLayout: BeatLayout; captionLook: CaptionLook } {
   const m = /^(\d{4})-(\d{2})-(\d{2})(-pm)?/.exec(label);
   let base: number;
   if (m) {
@@ -61,6 +75,7 @@ export function rotationFor(label: string, index: number): { style: CardStyle; b
   return {
     style: CARD_STYLES[(base + index) % n],
     beatLayout: BEAT_LAYOUTS[(base + 2 * index + 1) % n],
+    captionLook: index % 3 === 2 && base % 4 === 3 ? 'phrase' : (base + index) % 2 ? 'pill' : 'panel',
   };
 }
 
@@ -409,15 +424,16 @@ function tracePill(ctx: CanvasRenderingContext2D, x: number, y: number, width: n
   ctx.closePath();
 }
 
-function drawPhotoCover(ctx: CanvasRenderingContext2D, photo: HTMLImageElement, width: number, height: number) {
-  const scale = Math.max(width / photo.width, height / photo.height);
-  const drawnWidth = photo.width * scale;
-  const drawnHeight = photo.height * scale;
+function drawPhotoCover(ctx: CanvasRenderingContext2D, photo: HTMLImageElement, width: number, height: number, view?: PhotoView) {
+  const source = view ?? { source: photo, width: photo.width, height: photo.height, zoom: 1 };
+  const scale = Math.max(width / source.width, height / source.height) * source.zoom;
+  const drawnWidth = source.width * scale;
+  const drawnHeight = source.height * scale;
   const x = (width - drawnWidth) / 2;
   // Anchor toward the top of the photo, where faces usually are.
-  const y = (height - drawnHeight) * 0.3;
+  const y = (height - drawnHeight) * (view?.anchorY ?? 0.3);
 
-  ctx.drawImage(photo, x, y, drawnWidth, drawnHeight);
+  ctx.drawImage(source.source, x, y, drawnWidth, drawnHeight);
 }
 
 function drawPlaceholder(ctx: CanvasRenderingContext2D, width: number, height: number) {
@@ -482,7 +498,7 @@ function drawBase(ctx: CanvasCtx, width: number, height: number, photoHeight: nu
   pctx.rect(0, 0, width, photoHeight);
   pctx.clip();
   if (options.photo) {
-    drawPhotoCover(pctx, options.photo, width, photoHeight);
+    drawPhotoCover(pctx, options.photo, width, photoHeight, options.photoView);
   } else {
     drawPlaceholder(pctx, width, photoHeight);
   }

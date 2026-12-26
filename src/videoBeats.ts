@@ -1,14 +1,12 @@
+import { PROXY, proxyFetch, proxyUrl } from './proxy';
 // Drafts a video script from a card. Produces, per beat: a SHORT on-screen caption, a FULLER spoken
 // narration sentence (so the voice tells the whole story while slides stay readable), and a photo
-// subject to depict. Drafts via the server-side proxy (the worker/resolver runs Claude first, then
-// Groq — keys never touch the browser), then a direct browser Claude call if a key is present (local
+// subject to depict. Drafts via the server-side proxy (the hosted worker's ?mode=beats, or this PC's
+// resolver, runs Claude first, then Groq — keys never touch the browser), then a direct browser Claude call if a key is present (local
 // dev only), then a local heuristic — so the button always yields an editable starting point.
 
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const MODEL = 'claude-opus-4-8';
-// Beats proxy: the hosted worker (?mode=beats) when set, else the local resolver's /beats. It runs
-// Groq's LLM server-side so the key never reaches the browser.
-const PROXY = import.meta.env.VITE_TTS_PROXY_URL;
 
 // Rich, few-shot drafting prompt (authored by Claude) so the free Groq model produces
 // broadcast-quality scripts. Keep this in sync with the copies in scripts/resolver.py and
@@ -141,8 +139,8 @@ async function fromProxy(input: BeatsInput): Promise<DraftedBeats | null> {
   const params = new URLSearchParams({ headline: input.headline.trim(), subline: input.subline.trim() });
   if (input.details) params.set('details', input.details.trim());
   if (input.source) params.set('source', cleanSource(input.source));
-  const url = PROXY ? `${PROXY}${PROXY.includes('?') ? '&' : '?'}mode=beats&${params}` : `http://localhost:5199/beats?${params}`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(25000) });
+  const url = PROXY ? proxyUrl('beats', Object.fromEntries(params)) : `http://localhost:5199/beats?${params}`;
+  const response = await proxyFetch(url, { signal: AbortSignal.timeout(25000) });
   if (!response.ok) {
     return null;
   }

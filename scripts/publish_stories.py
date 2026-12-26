@@ -6,7 +6,14 @@ that post still exists: a post deleted during the review window never becomes a 
 
 - A video of 60 seconds or less goes up as a video story (the API's limit for stories).
 - Anything else goes up as its card image (the 9:16 card when rendered, else the 4:5 one).
-- At most MAX_PER_DAY stories a day; each queue item gets "storyId" so it is never posted twice.
+- At most MAX_PER_DAY stories a day (one per news post); each queue item gets "storyId" so it is never
+  posted twice.
+- Only while the news is fresh and people are up: within FRESH_HOURS of the post going live, and between
+  AWAKE hours. (Until Dec 25 the limit was 4 a day and any post under 20 hours old counted, so the day's
+  stories were used up at 00:05 on yesterday's posts and today's news got none.)
+
+The same job measures every recent post and reports new comments (scoreboard.py), and warns the owner when the
+PC is almost out of memory (pc_health.py).
 
   python scripts/publish_stories.py            # post what's due
   python scripts/publish_stories.py --dry-run  # list what would be posted
@@ -28,7 +35,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTENT = os.path.join(ROOT, "content")
 RUNS = os.path.join(CONTENT, ".runs")
 LOG = os.path.join(CONTENT, "stories.log")
-MAX_PER_DAY = 4
+MAX_PER_DAY = 6
+FRESH_HOURS = 4
+AWAKE = (6, 22)   # local hours; Ghana is on GMT
 STORY_VIDEO_MAX = 60
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -71,14 +80,21 @@ def due_items(now):
             if not item.get("postId") or item.get("storyId") or item.get("storySkip"):
                 continue
             when = _when(item)
-            if not when or when > now or when < now - timedelta(hours=20):
-                continue   # not live yet, or too old for a story
+            if not when or when > now or when < now - timedelta(hours=FRESH_HOURS):
+                continue   # not live yet, or no longer news
             yield label, path, queue, item
 
 
 def still_there(post_id, token):
-    r = requests.get(f"{publish.GRAPH}/{post_id}", params={"fields": "id", "access_token": token}, timeout=30)
-    return r.ok and "id" in (r.json() or {})
+    """True = on the page, False = removed, None = no clear answer (ask again at the next run)."""
+    try:
+        r = requests.get(f"{publish.GRAPH}/{post_id}", params={"fields": "id", "access_token": token}, timeout=30)
+        body = r.json() or {}
+    except (requests.RequestException, ValueError):
+        return None
+    if r.ok and "id" in body:
+        return True
+    return False if "does not exist" in str((body.get("error") or {}).get("message")) else None
 
 
 def video_story(page_id, token, path):
@@ -136,6 +152,19 @@ def main():
     fb = publish.load_secrets()["facebook"]
     page_id, token = fb["page_id"], fb["page_token"]
     now = datetime.now(timezone.utc)
+    if not a.dry_run:
+        try:
+            import scoreboard
+            scoreboard.update(log=log)
+        except Exception as e:   # the numbers must never stop the stories
+            log(f"scoreboard: skipped ({str(e)[:160]})")
+        try:
+            import pc_health
+            pc_health.alert_once_a_day(log=log)
+        except Exception as e:
+            log(f"memory check: skipped ({str(e)[:120]})")
+    if not AWAKE[0] <= datetime.now().hour < AWAKE[1] and not a.dry_run:
+        return 0
     os.makedirs(RUNS, exist_ok=True)
     state_path = os.path.join(RUNS, f"stories_{date.today().isoformat()}.json")
     state = json.load(open(state_path, encoding="utf-8")) if os.path.exists(state_path) else {"posted": []}
@@ -150,7 +179,10 @@ def main():
         elif a.dry_run:
             print(f"would post {kind} story: {head}")
             continue
-        elif not still_there(item["postId"], token):
+        elif (there := still_there(item["postId"], token)) is None:
+            log(f"Facebook gave no clear answer, trying again next time: {head}")
+            continue
+        elif not there:
             item["storySkip"] = "post no longer on the page"
             log(f"skip (post was removed): {head}")
         else:

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { BeatLayout, CardFormat, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
+import type { BeatLayout, CaptionLook, CardFormat, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
 import { drawCard, formatSizes, pointsFromScenes, templateMeta } from './cardEngine';
 import type { ImageResult, SearchPlan } from './imageSearch';
 import { buildHeuristicPlan, dedupeResults, filterByExcludeTerms, findBestPhoto, findStoryImages, loadImage, loadImageWithProxyFallback, searchCommons, searchGoogleImages, searchOpenverse, searchSerperImages, searchWikipediaImages } from './imageSearch';
@@ -151,13 +151,14 @@ export default function CardDesigner({
   const [videoSound, setVideoSound] = useState<string>('none'); // a SOUND_LABELS key or a `track:<file>` id (generated tones sounded like a hum: default voice only)
   const [musicTracks, setMusicTracks] = useState<MusicTrack[]>([]);
   const [videoVoice, setVideoVoice] = useState<VideoVoice>('none');
-  const [groqVoiceName, setGroqVoiceName] = useState('austin'); // Orpheus voice when videoVoice==='groq' (male, like the July videos that got 150-450 views)
+  const [groqVoiceName, setGroqVoiceName] = useState('hannah'); // Orpheus voice when videoVoice==='groq' (owner, Dec 26: the female voice, the male ones stay in the menu)
   const [previewingSound, setPreviewingSound] = useState(false);
   const previewCtxRef = useRef<AudioContext | null>(null);
   const [format, setFormat] = useState<CardFormat>('portrait');
   // Card look and video slide layout (owner, Dec 24: variety, so posts don't all look the same).
   const [cardStyle, setCardStyle] = useState<CardStyle>('classic');
   const [videoLayout, setVideoLayout] = useState<BeatLayout>('framed');
+  const [captionLook, setCaptionLook] = useState<CaptionLook>('panel');
   const [photo, setPhoto] = useState<HTMLImageElement | null>(null);
   const [photoName, setPhotoName] = useState('');
   const [photoSourcePage, setPhotoSourcePage] = useState('');
@@ -743,7 +744,7 @@ export default function CardDesigner({
     setVideoProgress(0);
     try {
       const { blob, extension } = await exportCardVideo(
-        { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift, points: cardPoints(), style: cardStyle, beatLayout: videoLayout },
+        { template, format, photo, logo, headline, subline, highlight, attribution, chip, statValue, postHandle, postMeta, footer, handle, accent, dim, headlineShift: textShift, points: cardPoints(), style: cardStyle, beatLayout: videoLayout, captionLook },
         { scenes: videoBeats.split('\n').map((beat) => beat.trim()).filter(Boolean), narration: videoNarration.split('\n').map((line) => line.trim()).filter(Boolean), beatPhotos: beatImages, motion: videoMotion, sound: (isTrackId(videoSound) ? 'none' : (videoSound as VideoSound)), musicUrl: isTrackId(videoSound) ? (musicUrlFor(videoSound, musicTracks) ?? undefined) : undefined, voice: videoVoice, voiceName: videoVoice === 'groq' ? groqVoiceName : undefined, hook: videoHook.trim() || undefined, question: videoQuestion.trim() || undefined },
         (progress) => setVideoProgress(progress),
       );
@@ -1560,6 +1561,14 @@ export default function CardDesigner({
                   <option value="framed">Framed — photo in a frame, text below</option>
                   <option value="full">Full — photo or footage edge to edge, text over it</option>
                   <option value="stacked">Text first — text on top, framed photo below</option>
+                </select>
+              </label>
+              <label className="gn-field">
+                <span className="gn-label">Live captions</span>
+                <select className="gn-select" value={captionLook} onChange={(event) => setCaptionLook(event.target.value as CaptionLook)}>
+                  <option value="panel">Dark panel — the spoken word in gold</option>
+                  <option value="pill">Gold box — on the spoken word</option>
+                  <option value="phrase">Whole phrase — lights up as it is said</option>
                 </select>
               </label>
               <div className="gn-field">

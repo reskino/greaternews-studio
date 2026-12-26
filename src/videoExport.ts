@@ -1,9 +1,10 @@
 import type { CardOptions } from './cardEngine';
-import { formatSizes } from './cardEngine';
+import { drawCard, formatSizes } from './cardEngine';
+import { PROXY, proxyFetch } from './proxy';
 import { speakable } from './speakable';
 import { pauseStarts, tokenMap } from './voiceTiming';
-import { buildScenes, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle, estimatedStarts } from './videoScenes';
-import type { BeatMedia, VideoScene } from './videoScenes';
+import { buildScenes, captionAlpha, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle, estimatedStarts, openerCut, openerView, shareOpenerClip } from './videoScenes';
+import type { BeatClip, BeatMedia, VideoScene } from './videoScenes';
 import { scheduleBed } from './videoAudio';
 import type { VideoSound } from './videoAudio';
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
@@ -22,6 +23,7 @@ export type VideoConfig = {
   scenes?: string[];
   narration?: string[];
   beatPhotos?: BeatMedia[]; // a photo or a real news clip per beat (see newsClips.ts)
+  openerClip?: BeatClip | null; // footage of the story the opening card cuts to (its own video element)
   motion?: VideoMotion;
   sound?: VideoSound;
   musicUrl?: string; // a user-provided music track (overrides the synth bed when set)
@@ -46,14 +48,15 @@ const MOTION: Record<VideoMotion, MotionSpec> = {
   minimal: { zoom: 0, transition: 'cut', transitionMs: 0 },
 };
 
-const HOLD_MS = 500;
+const HOLD_MS = 300;
+const TAIL_MS = 450; // after the last word (the voice starts 200 ms in); it was 900, a still card nobody waits for
 const FPS = 30;
 const AUDIO_SR = 48000; // encode audio at 48k so AAC/opus is universally compatible
 const VIDEO_BITRATE = 8_000_000;
 const AUDIO_BITRATE = 192_000;
 // Voiceover endpoint: the hosted Cloudflare proxy when set (works on any device), otherwise the
 // local resolver (scripts/resolver.py) for desktop use. The key lives server-side either way.
-const TTS_URL = import.meta.env.VITE_TTS_PROXY_URL || 'http://localhost:5199/tts';
+const TTS_URL = PROXY || 'http://localhost:5199/tts';
 
 function pickMimeType() {
   const candidates = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
@@ -171,7 +174,7 @@ async function fetchVoiceover(voice: VideoVoice, text: string, voiceName?: strin
   const nameParam = voiceName ? `&name=${encodeURIComponent(voiceName)}` : '';
   // The offline voice is made on this PC's processor: about real time, so ~50 s for a full narration.
   const limitMs = voice === 'kokoro' ? 240000 : 90000;
-  const response = await fetch(`${TTS_URL}?voice=${voice}${nameParam}&times=1&text=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(limitMs) });
+  const response = await proxyFetch(`${TTS_URL}?voice=${voice}${nameParam}&times=1&text=${encodeURIComponent(text)}`, { signal: AbortSignal.timeout(limitMs) });
   if (!response.ok) {
     throw new Error(`voice ${response.status}: ${(await response.text().catch(() => '')).slice(0, 160)}`);
   }
@@ -213,7 +216,7 @@ function fitToVoice(built: VideoScene[], voice: VoiceTrack): boolean {
   if (firstPiece.some((i) => i < 0)) return false;
   const slideStart = built.map((_, s) => (s === 0 ? 0 : Math.max(0, starts[offsets[firstPiece[s]]] - LEAD_MS)));
   for (let s = 1; s < slideStart.length; s += 1) slideStart[s] = Math.max(slideStart[s], slideStart[s - 1] + 800);
-  const end = Math.max(voice.buffer.duration * 1000 + 900, slideStart[slideStart.length - 1] + 1800);
+  const end = Math.max(voice.buffer.duration * 1000 + TAIL_MS, slideStart[slideStart.length - 1] + 1800);
   built.forEach((scene, s) => {
     scene.durationMs = Math.round((s + 1 < built.length ? slideStart[s + 1] : end) - slideStart[s]);
   });
@@ -252,8 +255,8 @@ function drawClipScene(ctx: CanvasRenderingContext2D, scene: VideoScene, width: 
 }
 
 // A story beat: backdrop (clips: their live frame, blurred, under the tint), the media frame with a
-// slow push-in, then the text layer sliding in.
-function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number, accent: string) {
+// slow push-in, then the text layer sliding in. (paint() draws the live caption, on top of any slide change.)
+function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number) {
   const p = localMs / scene.durationMs;
   if (scene.clip && !scene.frame?.fade) { // edge-to-edge footage covers its own backdrop
     ctx.save();
@@ -269,17 +272,18 @@ function drawBeat(ctx: CanvasRenderingContext2D, scene: VideoScene, width: numbe
     : 0;
   if (scene.frame) drawMediaFrame(ctx, scene.frame, p, zoom, offsetX, punch);
   drawOverlay(ctx, scene, height, localMs, offsetX);
-  drawSubtitle(ctx, scene, localMs, offsetX, accent);
 }
 
-function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number, accent = '#f3c457') {
+function drawAny(ctx: CanvasRenderingContext2D, scene: VideoScene, width: number, height: number, localMs: number, zoom: number, offsetX: number) {
   if (scene.overlay) {
-    drawBeat(ctx, scene, width, height, localMs, zoom, offsetX, accent);
+    drawBeat(ctx, scene, width, height, localMs, zoom, offsetX);
     return;
   }
-  if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
+  if (scene.opener && zoom > 0) { // the opening card: same design, living picture ('minimal' motion keeps it still)
+    drawCard(scene.bitmap, { ...scene.opener.options, photoView: openerView(scene.opener, localMs, scene.durationMs) });
+    ctx.drawImage(scene.bitmap, offsetX, 0, width, height);
+  } else if (scene.clip) drawClipScene(ctx, scene, width, height, localMs / scene.durationMs, zoom, offsetX);
   else drawScene(ctx, scene.bitmap, width, height, localMs / scene.durationMs, zoom, offsetX);
-  drawSubtitle(ctx, scene, localMs, offsetX, accent); // the opening card, when the voice opens with a hook
 }
 
 // Clip frames advance at 15fps (each needs a seek) — smooth enough for footage, half the seeks.
@@ -299,9 +303,18 @@ function seekTo(video: HTMLVideoElement, time: number): Promise<void> {
   });
 }
 
-// Where in its clip a scene is `localMs` in: from the clip's start, looping if the beat outlasts it.
-function clipTime(scene: VideoScene, localMs: number) {
-  const { video, start } = scene.clip!;
+// The clip a scene shows `localMs` in, if any, and how long it has been showing (the opener cuts to its
+// footage midway).
+function clipOn(scene: VideoScene, localMs: number): { clip: BeatClip; ms: number } | null {
+  if (scene.opener?.clip) {
+    const cut = openerCut(scene.durationMs);
+    return cut !== null && localMs >= cut ? { clip: scene.opener.clip, ms: localMs - cut } : null;
+  }
+  return scene.clip ? { clip: scene.clip, ms: localMs } : null;
+}
+
+// Where in its clip that is: from the clip's start, looping if the beat outlasts it.
+function clipTime({ video, start }: BeatClip, localMs: number) {
   const length = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : start + 30;
   const span = Math.max(0.5, length - start - 0.1);
   const t = Math.floor((localMs / 1000) * CLIP_FPS) / CLIP_FPS;
@@ -326,7 +339,7 @@ type Timeline = {
 function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTrack | null): Timeline {
   const { width, height } = formatSizes[options.format];
   const scenes = config.scenes ?? [];
-  const built = buildScenes(options, scenes, config.beatPhotos ?? [], closeLine(config.question), Boolean(config.hook?.trim()));
+  const built = buildScenes(options, scenes, config.beatPhotos ?? [], closeLine(config.question), Boolean(config.hook?.trim()), config.openerClip ?? null);
   const style = MOTION[config.motion ?? 'subtle'];
 
   // Fit the scenes to the narration: each slide is on screen while ITS line is spoken (opening card =
@@ -334,7 +347,7 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTr
   // from the voice itself so pictures and captions match the words. Never capped: a 2.8x cap used to
   // cut every narration past ~71s off mid-sentence (Dec 2026).
   if (voice && built.length > 0 && !fitToVoice(built, voice)) {
-    const voiceMs = voice.buffer.duration * 1000 + 900;
+    const voiceMs = voice.buffer.duration * 1000 + TAIL_MS;
     const weights = sceneWeights(built.length, voice.pieces);
     if (weights) {
       const sum = weights.reduce((a, b) => a + b, 0);
@@ -374,6 +387,7 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTr
     }
   }
 
+  shareOpenerClip(built); // the slide times are final now
   const starts: number[] = [];
   let acc = 0;
   for (const scene of built) {
@@ -412,19 +426,21 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTr
 
   async function prepare(elapsed: number) {
     for (const { scene, local } of visible(elapsed)) {
-      if (scene.clip) await seekTo(scene.clip.video, clipTime(scene, local));
+      const on = clipOn(scene, local);
+      if (on) await seekTo(on.clip.video, clipTime(on.clip, on.ms));
     }
   }
 
   function playLive(elapsed: number) {
-    const on = new Set(visible(elapsed).filter((v) => v.scene.clip).map((v) => v.scene));
+    const on = visible(elapsed).map(({ scene, local }) => clipOn(scene, local)?.clip).filter((clip): clip is BeatClip => Boolean(clip));
     for (const scene of built) {
-      if (!scene.clip) continue;
-      const video = scene.clip.video;
-      if (on.has(scene) && video.paused) {
-        video.currentTime = scene.clip.start;
+      const clip = scene.opener?.clip ?? scene.clip;
+      if (!clip) continue;
+      const { video } = clip;
+      if (on.includes(clip) && video.paused) {
+        video.currentTime = clip.start;
         void video.play().catch(() => undefined);
-      } else if (!on.has(scene) && !video.paused) {
+      } else if (!on.includes(clip) && !video.paused) {
         video.pause();
       }
     }
@@ -443,17 +459,23 @@ function buildTimeline(options: CardOptions, config: VideoConfig, voice: VoiceTr
     const a = inTransition ? easeOutCubic((style.transitionMs - remaining) / style.transitionMs) : 0;
 
     if (inTransition && style.transition === 'slide') {
-      drawAny(ctx!, built[index], width, height, local, style.zoom, -width * a, options.accent);
-      drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, width * (1 - a), options.accent);
+      drawAny(ctx!, built[index], width, height, local, style.zoom, -width * a);
+      drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, width * (1 - a));
     } else {
-      drawAny(ctx!, built[index], width, height, local, style.zoom, 0, options.accent);
+      drawAny(ctx!, built[index], width, height, local, style.zoom, 0);
       if (inTransition && style.transition === 'crossfade') {
         ctx!.save();
         ctx!.globalAlpha = a;
-        drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, 0, options.accent);
+        drawAny(ctx!, built[index + 1], width, height, 0, style.zoom, 0);
         ctx!.restore();
       }
     }
+
+    // The caption stays out of the fade between slides, which mixed the old one with the new one for half a second.
+    ctx!.save();
+    ctx!.globalAlpha = captionAlpha(built[index], inTransition ? built[index + 1] : null, a);
+    drawSubtitle(ctx!, built[index], local, 0, options.accent ?? '#f3c457');
+    ctx!.restore();
 
     // The video's ONE logo, fixed (it doesn't zoom or slide with the scenes). The closing card
     // carries a big mark of its own, so this one fades out as that card comes in.

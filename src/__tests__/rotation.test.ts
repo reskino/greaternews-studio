@@ -23,4 +23,18 @@ describe('rotationFor', () => {
     expect(BEAT_LAYOUTS).toContain(look.beatLayout);
     expect(rotationFor('ddcover-ghana-budget-2027', 0)).toEqual(look);
   });
+
+  it('mixes the panel and the gold box, with the whole phrase now and then', () => {
+    const seen: Record<string, number> = { panel: 0, pill: 0, phrase: 0 };
+    for (let day = 1; day <= 28; day += 1) {
+      for (const slot of ['', '-pm']) {
+        const run = [0, 1, 2].map((i) => rotationFor(`2027-02-${String(day).padStart(2, '0')}${slot}`, i).captionLook);
+        expect(run[0]).not.toBe(run[1]);
+        run.forEach((look) => { seen[look] += 1; });
+      }
+    }
+    expect(seen.phrase).toBeGreaterThan(0);
+    expect(seen.phrase).toBeLessThan(168 / 8);
+    expect(Math.abs(seen.panel - seen.pill)).toBeLessThan(168 / 8);
+  });
 });

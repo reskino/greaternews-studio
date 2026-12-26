@@ -144,8 +144,9 @@ def resolve_schedule(value):
 # ---------- Facebook ----------
 
 # Reels are what Facebook shows to people who don't follow the page yet; an ordinary page video
-# mostly reaches existing followers (2026-12-07: 8 followers, videos at 0-10 views). News clips are
-# 9:16 and under 90s, so they post as Reels; longer videos (Deep Dives) stay ordinary videos.
+# mostly reaches existing followers (2026-12-07: 8 followers, videos at 0-10 views; 2026-12-25: a Deep Dive
+# sent the ordinary way had 8 views after 11 hours, that week's Reels about 200 in a day). Meta's limit for
+# Reels sent through the API is 90 seconds; anything longer stays an ordinary video.
 REEL_MAX_SECONDS = 89
 RUPLOAD = "https://rupload.facebook.com/video-upload/v21.0"
 
@@ -203,6 +204,27 @@ def publish_reel(page_id, token, video_path, description, scheduled_ts=None, sta
     raise RuntimeError(f"reel {video_id} not published: {problem}")
 
 
+def set_cover(video_id, token, image_path, tries=6, pause=20):
+    """Give a Reel its own cover (a Deep Dive's cover card). The Reels call takes none, so it is added to the
+    uploaded video, which Facebook may still be preparing: hence the tries. True when Facebook accepted it;
+    otherwise the Reel simply shows one of its own frames."""
+    for n in range(tries):
+        try:
+            with open(image_path, "rb") as handle:
+                r = requests.post(f"{GRAPH}/{video_id}/thumbnails", timeout=120,
+                                  data={"is_preferred": "true", "access_token": token},
+                                  files={"source": (os.path.basename(image_path), handle, "image/png")})
+            if r.ok and r.json().get("success", True):
+                return True
+            problem = r.text[:160]
+        except (OSError, ValueError, requests.RequestException) as e:
+            problem = str(e)[:160]
+        if n < tries - 1:
+            time.sleep(pause)
+    print(f"  cover not set: {problem}")
+    return False
+
+
 def publish_facebook(item, creds, scheduled_ts=None):
     page_id = creds["page_id"]
     token = creds["page_token"]
@@ -218,10 +240,18 @@ def publish_facebook(item, creds, scheduled_ts=None):
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"video not found: {video_path}")
         seconds = video_seconds(video_path)
-        if not item.get("thumb") and not item.get("asVideo") and seconds and 3 <= seconds <= REEL_MAX_SECONDS:
+        # Optional cover (a Deep Dive's cover card) so the page shows the headline card, not whatever frame
+        # Facebook picks.
+        thumb = item.get("thumb")
+        thumb_path = os.path.join(ROOT, "content", thumb) if thumb else None
+        if thumb_path and not os.path.exists(thumb_path):
+            thumb_path = None
+        if not item.get("asVideo") and seconds and 3 <= seconds <= REEL_MAX_SECONDS:
             try:
                 reel_id = publish_reel(page_id, token, video_path, item["text"], scheduled_ts)
                 item["format"] = "reel"
+                if thumb_path:
+                    item["coverSet"] = set_cover(reel_id, token, thumb_path)
                 return reel_id
             except Exception as e:   # the story still goes out, as an ordinary video
                 print(f"  reel failed ({str(e)[:160]}) — posting as an ordinary video instead")
@@ -229,12 +259,6 @@ def publish_facebook(item, creds, scheduled_ts=None):
         if scheduled_ts:
             vdata["published"] = "false"
             vdata["scheduled_publish_time"] = str(scheduled_ts)
-        # Optional custom thumbnail (e.g. a Deep Dive's cover card) so the feed shows the headline
-        # card, not whatever frame Facebook picks.
-        thumb = item.get("thumb")
-        thumb_path = os.path.join(ROOT, "content", thumb) if thumb else None
-        if thumb_path and not os.path.exists(thumb_path):
-            thumb_path = None
         with open(video_path, "rb") as handle:
             files = {"source": handle}
             thumb_handle = open(thumb_path, "rb") if thumb_path else None

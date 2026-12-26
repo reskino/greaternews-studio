@@ -1,7 +1,7 @@
 // Headless batch renderer: fetches a card spec from the local render server,
 // draws every card in every requested size, records the videos, and POSTs the
 // files back to the server. Driven by scripts/render_assets.py.
-import type { BeatLayout, CardFormat, CardOptions, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
+import type { BeatLayout, CaptionLook, CardFormat, CardOptions, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
 import { drawCard, formatSizes, pointsFromScenes, rotationFor } from './cardEngine';
 import { fetchArticleImage } from './article';
 import { extractEntities, findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey } from './imageSearch';
@@ -11,7 +11,7 @@ import { findBestClip, loadClipVideo } from './newsClips';
 import { isBeatClip } from './videoScenes';
 import { trackForMood } from './music';
 import type { MusicTrack } from './music';
-import type { BeatClip, BeatMedia } from './videoScenes';
+import { planBeats, type BeatClip, type BeatMedia } from './videoScenes';
 
 const SERVER = 'http://localhost:5198';
 
@@ -112,6 +112,22 @@ function serverTracks(): Promise<MusicTrack[]> {
   return tracksCache;
 }
 
+// A second player for the same clip: the opener and the slide show different moments of it at once.
+async function copyClip(clip: BeatClip): Promise<BeatClip | null> {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  if (clip.video.crossOrigin !== null) video.crossOrigin = clip.video.crossOrigin;
+  const ready = new Promise<boolean>((resolve) => {
+    window.setTimeout(() => resolve(false), 15000);
+    video.onloadeddata = () => resolve(true);
+    video.onerror = () => resolve(false);
+  });
+  video.src = clip.video.currentSrc || clip.video.src;
+  return (await ready) ? { ...clip, video } : null;
+}
+
 type CardSpec = {
   slug: string;
   template?: CardTemplate;
@@ -130,6 +146,7 @@ type CardSpec = {
   // Missing = the run's rotation (rotationFor): neighbouring posts get different looks.
   cardStyle?: CardStyle;
   videoLayout?: BeatLayout;
+  captionLook?: CaptionLook;
   headlineShift?: number;
   photoUrl?: string | null;
   articleUrl?: string | null;
@@ -156,6 +173,7 @@ type CardSpec = {
   // "news:<file>", "own:<id>"), never used again; and slides that must stay text (its last resort).
   rejectedPictures?: string[];
   textSlides?: number[];
+  photoStock?: string; // the stock subject of the main photo this card already showed (pinned by the supervisor)
   motion?: 'subtle' | 'dynamic' | 'minimal';
   sound?: VideoSound;
   music?: string; // a track in public/music/ (file name) or a full URL — overrides the synth bed
@@ -188,10 +206,18 @@ function log(message: string, cls = '') {
   void fetch(`${SERVER}/log`, { method: 'POST', body: `${new Date().toISOString().slice(11, 19)} ${message}` }).catch(() => undefined);
 }
 
+// A PC that is out of memory for a moment refuses the file; a finished video was thrown away for it (Dec 26).
 async function upload(name: string, blob: Blob) {
-  const response = await fetch(`${SERVER}/save?name=${encodeURIComponent(name)}`, { method: 'POST', body: blob });
-  if (!response.ok) {
-    throw new Error(`Upload failed: HTTP ${response.status}`);
+  for (let wait = 3; ; wait *= 2) {
+    try {
+      const response = await fetch(`${SERVER}/save?name=${encodeURIComponent(name)}`, { method: 'POST', body: blob });
+      if (response.ok) return;
+      throw new Error(`Upload failed: HTTP ${response.status}`);
+    } catch (error) {
+      if (wait > 24) throw error;
+      log(`${name}: not saved (${String(error).slice(0, 80)}), trying again in ${wait}s`);
+      await new Promise((resolve) => window.setTimeout(resolve, wait * 1000));
+    }
   }
 }
 
@@ -229,7 +255,8 @@ type PhotoSource = 'photoUrl' | 'justice' | 'article' | 'search' | 'fallback' | 
 type RenderReport = {
   slug: string;
   photo: { source: PhotoSource; query?: string; credit: string; url?: string; id?: string };
-  beats: Array<{ query: string; kind: 'clip' | 'news' | 'photo' | 'broll' | 'none'; credit?: string; url?: string; key?: string }>;
+  // kind 'main': the card's main photo; 'reuse': the story's pictures again with an effect (videoScenes.planBeats).
+  beats: Array<{ query: string; kind: 'clip' | 'news' | 'photo' | 'broll' | 'main' | 'reuse' | 'none'; credit?: string; url?: string; key?: string; effect?: string }>;
   files: string[];
   errors: string[];
   look?: string; // the card style and slide layout this card was drawn with
@@ -245,6 +272,24 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
     promise,
     new Promise<T>((_, reject) => window.setTimeout(() => reject(new Error(`timed out after ${Math.round(ms / 1000)}s`)), ms)),
   ]);
+}
+
+// For the video itself: gives up when it stops moving, not when it is only slow. A fixed five minutes threw a
+// good video away on Dec 26, when another program kept the PC busy (they normally take one to two and a half).
+function whileMoving<T>(promise: Promise<T>, lastMove: () => number, stuckMs = 300_000, mostMs = 900_000): Promise<T> {
+  const began = performance.now();
+  return new Promise<T>((resolve, reject) => {
+    const watch = window.setInterval(() => {
+      const now = performance.now();
+      const why = now - Math.max(began, lastMove()) > stuckMs ? `stood still for ${Math.round(stuckMs / 1000)}s`
+        : now - began > mostMs ? `timed out after ${Math.round(mostMs / 1000)}s` : '';
+      if (why) {
+        window.clearInterval(watch);
+        reject(new Error(why));
+      }
+    }, 2000);
+    promise.then(resolve, reject).finally(() => window.clearInterval(watch));
+  });
 }
 
 async function run() {
@@ -361,21 +406,35 @@ async function run() {
           const rejectedStock = new Set((card.rejectedPictures ?? []).filter((key) => key.startsWith('pxp:')).map((key) => key.slice(4)));
           const story = card.headline ?? '';
           const line = [card.headline, card.subline].filter(Boolean).join(' — ');
-          const generic = alternatives(card.brollQueries?.[0] ?? '');
-          if (!generic.length && card.photoQuery) {
-            const names = [card.photoQuery, ...(card.photoFallbacks ?? [])].filter((name): name is string => !!name && !!name.trim());
-            const fresh = await slideSubjects(story, line, [...tried], names);
-            generic.push(...fresh.filter((item) => item.kind === 'broll').map((item) => item.subject));
-          }
-          for (const query of generic.slice(0, 3)) {
-            const found = await withTimeout(stockPhoto(query, line, rejectedStock, story), 210_000).catch(() => null);
-            if (found) {
-              photo = found.image;
-              photoCredit = '';
-              report.photo = { source: 'stock', query, credit: '', url: found.url, id: found.id };
-              log(`${card.slug}: photo via stock "${query}" (looked at first)`, 'ok');
-              break;
+          // The stock subject this card already showed (pinned by the supervisor, so a re-render keeps the
+          // same photo: Dec 25 a re-pinned b-roll subject lost a card its photo and the story was held),
+          // then the writer's b-roll subjects for every slide (calm ones for a tragedy), then fresh ones.
+          const generic: string[] = [];
+          const addSubject = (subject: string) => {
+            const key = subject.trim().toLowerCase();
+            if (key && !generic.some((known) => known.toLowerCase() === key)) generic.push(subject.trim());
+          };
+          if (card.photoStock) addSubject(card.photoStock);
+          (card.brollQueries ?? []).forEach((query) => alternatives(query).forEach(addSubject));
+          const tryStock = async (subjects: string[]) => {
+            for (const query of subjects) {
+              const found = await withTimeout(stockPhoto(query, line, rejectedStock, story), 210_000).catch(() => null);
+              if (found) {
+                photo = found.image;
+                photoCredit = '';
+                report.photo = { source: 'stock', query, credit: '', url: found.url, id: found.id };
+                log(`${card.slug}: photo via stock "${query}" (looked at first)`, 'ok');
+                return;
+              }
             }
+          };
+          await tryStock(generic.slice(0, 4));
+          if (!photo) {   // fresh subjects always get the last tries (a no-match is cached, so this stays quick)
+            const names = [card.photoQuery, ...(card.photoFallbacks ?? [])].filter((name): name is string => !!name && !!name.trim());
+            const fresh = (await slideSubjects(story, line, [...tried, ...generic], names))
+              .filter((item) => item.kind === 'broll' && !generic.some((known) => known.toLowerCase() === item.subject.toLowerCase()))
+              .map((item) => item.subject);
+            await tryStock(fresh.slice(0, 2));
           }
         }
         if (!photo) {
@@ -406,11 +465,12 @@ async function run() {
         headlineShift: card.headlineShift ?? 0,
         style: card.cardStyle ?? rotationFor(spec.date, cardIndex).style,
         beatLayout: card.videoLayout ?? rotationFor(spec.date, cardIndex).beatLayout,
+        captionLook: card.captionLook ?? rotationFor(spec.date, cardIndex).captionLook,
         // Key points fill the lower card: the card's own, else its video captions.
         points: card.points?.length ? card.points : pointsFromScenes(card.scenes, card.headline ?? '', card.statValue ?? ''),
       };
 
-      report.look = `card ${options.style}, slides ${options.beatLayout}`;
+      report.look = `card ${options.style}, slides ${options.beatLayout}, captions ${options.captionLook}`;
       log(`${card.slug}: look: ${report.look}`);
 
       // Always a 9:16 card too: the Stories job (scripts/publish_stories.py) posts it full-screen.
@@ -460,7 +520,7 @@ async function run() {
           if (!open(index)) continue;
           const own = await withTimeout(ownClip(card.photoQueries?.[index] ?? '', lineOf(index), usedOwn), 160_000).catch(() => null);
           if (!own) continue;
-          beatPhotos[index] = own.clip;
+          beatPhotos[index] = { ...own.clip, real: true };
           report.beats[index] = { query: report.beats[index].query, kind: 'clip', credit: own.clip.credit ?? own.clip.label, key: `own:${own.id}` };
           log(`${card.slug}: slide ${index + 1} uses your own footage (${own.clip.label})`, 'ok');
         }
@@ -475,7 +535,7 @@ async function run() {
             continue;
           }
           const credit = entry.credit || 'news footage';
-          beatPhotos[beat] = { video, label: credit, start: 0, credit, source: 'news' };
+          beatPhotos[beat] = { video, label: credit, start: 0, credit, source: 'news', real: true };
           report.beats[beat] = { query: entry.shows ?? '', kind: 'news', credit, key: `news:${entry.file}` };
           log(`${card.slug}: slide ${beat + 1} uses real footage (${credit.split(' · ')[0]}: ${entry.shows ?? ''})`, 'ok');
         }
@@ -493,7 +553,7 @@ async function run() {
                 log(`${card.slug}: slide ${index + 1} clip "${clip.title}" doesn't suit the line — looking again`);
                 continue;   // findBestClip put its title in usedClips: the next try skips it
               }
-              beatPhotos[index] = { video: clip.video, label: clip.label, start: clip.start, credit: clip.credit };
+              beatPhotos[index] = { video: clip.video, label: clip.label, start: clip.start, credit: clip.credit, real: true };
               report.beats[index] = { query, kind: 'clip', credit: clip.credit, key: `clip:${clip.title}` };
               log(`${card.slug}: slide ${index + 1} clip "${query}" — ${clip.title} (${clip.label})`, 'ok');
               return true;
@@ -563,11 +623,24 @@ async function run() {
           }
           if (open(index)) log(`${card.slug}: slide ${index + 1} found no fitting picture — text slide`, 'err');
         }
-        const hasClips = beatPhotos.some(isBeatClip);
+        // Slides nothing new fitted show the main photo once, then the story's pictures again with an
+        // effect (the same plan the video uses), so the supervisor knows they are reused by design.
+        planBeats(beatPhotos, Math.min(6, sceneCount), photo).forEach((plan, index) => {
+          if (plan.kind === 'main') report.beats[index] = { query: '', kind: 'main' };
+          else if (plan.kind === 'reuse') report.beats[index] = { query: '', kind: 'reuse', effect: plan.reuse.reuse };
+        });
+        const reused = report.beats.filter((entry) => entry.kind === 'reuse').length;
+        if (reused) log(`${card.slug}: ${reused} slide(s) show the story's pictures again with an effect (split, zoom or pan)`, 'ok');
+        // Real footage of the story plays in the opening card too (its second half), not only on its slide.
+        const footage = beatPhotos.find((media): media is BeatClip => isBeatClip(media) && media.real === true);
+        const openerClip = footage ? await copyClip(footage) : null;
+        if (openerClip) log(`${card.slug}: the opener cuts to the story's footage`, 'ok');
         log(`${card.slug}: beat media ready (${beatPhotos.filter(isBeatClip).length} clip(s), ${beatPhotos.filter((m) => m && !isBeatClip(m)).length} photo(s)) — exporting video…`);
         const videoStarted = performance.now();
         let nextMark = 0.1;
+        let moved = 0;
         const progress = (p: number) => {
+          moved = performance.now();
           if (p >= nextMark) {
             log(`${card.slug}: video ${Math.round(p * 100)}% (${Math.round((performance.now() - videoStarted) / 1000)}s)`);
             nextMark = Math.floor(p * 10) / 10 + 0.1;
@@ -582,7 +655,7 @@ async function run() {
         const usedTrack = moodTrack ?? (card.music ? (await serverTracks()).find((t) => t.url.endsWith(`/${card.music?.split('/').pop()}`)) : undefined);
         if (musicUrl) report.music = { file: musicUrl.split('/').pop() ?? '', credit: usedTrack?.credit ?? '' };
         try {
-          const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: card.voice, voiceName: card.voiceName, hook: card.hook, question: card.question, requireVoice: true }, progress), hasClips ? 300_000 : 240_000); // a narrated ~50s video takes >90s to encode; clips also seek
+          const { blob, extension } = await whileMoving(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, openerClip, motion: card.motion, sound: 'none', musicUrl, voice: card.voice, voiceName: card.voiceName, hook: card.hook, question: card.question, requireVoice: true }, progress), () => moved);
           log(`${card.slug}: video encoded in ${Math.round((performance.now() - videoStarted) / 1000)}s`);
           await upload(`${card.slug}_9x16.${extension}`, blob);
           rendered += 1;
@@ -599,7 +672,7 @@ async function run() {
           if (/no voiceover/.test(String(error)) && card.voice && card.voice !== 'none' && card.voice !== 'kokoro') {
             log(`${card.slug}: ${card.voice} voice failed (${String(error).slice(0, 90)}) - backup voice (Kokoro)`);
             try {
-              const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: 'kokoro', hook: card.hook, question: card.question, requireVoice: true }, progress), hasClips ? 420_000 : 360_000);
+              const { blob, extension } = await whileMoving(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, openerClip, motion: card.motion, sound: 'none', musicUrl, voice: 'kokoro', hook: card.hook, question: card.question, requireVoice: true }, progress), () => moved, 420_000);
               await upload(`${card.slug}_9x16.${extension}`, blob);
               rendered += 1;
               report.files.push(`${card.slug}_9x16.${extension}`);
@@ -614,7 +687,7 @@ async function run() {
           if (!saved && /no voiceover/.test(String(error)) && musicUrl) {
             log(`${card.slug}: no voice (${String(error).slice(0, 90)}) - making the music edition`);
             try {
-              const { blob, extension } = await withTimeout(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, motion: card.motion, sound: 'none', musicUrl, voice: 'none', hook: card.hook, question: card.question, readAlong: true }, progress), hasClips ? 300_000 : 240_000);
+              const { blob, extension } = await whileMoving(exportCardVideo({ ...options, format: 'story' }, { scenes: card.scenes ?? [], narration: card.narration, beatPhotos, openerClip, motion: card.motion, sound: 'none', musicUrl, voice: 'none', hook: card.hook, question: card.question, readAlong: true }, progress), () => moved);
               await upload(`${card.slug}_9x16.${extension}`, blob);
               rendered += 1;
               report.files.push(`${card.slug}_9x16.${extension}`);

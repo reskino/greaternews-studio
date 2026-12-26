@@ -15,7 +15,9 @@ Nothing posts here — this only prepares the queue.
 
 import json
 import os
+import re
 import sys
+from urllib.parse import urlparse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -23,28 +25,36 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
+# No web addresses in the caption: Meta's guidance for creators says captions without links do best, and Deep
+# Dives used to carry 3 to 11 (Dec 25). The full links stay in the cited brief, content/deep-dive/<slug>.md.
 def _source_line(s):
-    """A source is either 'Name' or {'name':..., 'url':...}."""
+    """A source by name and what it backs. A source is either 'Name' or {'name':..., 'url':...}."""
     if isinstance(s, dict):
-        name = (s.get("name") or "").strip()
-        url = (s.get("url") or "").strip()
-        if name and url:
-            return f"• {name} — {url}"
-        return f"• {name or url}" if (name or url) else ""
-    return f"• {s}".strip()
+        name = (s.get("name") or "").strip() or (urlparse(s.get("url") or "").hostname or "").removeprefix("www.")
+    else:
+        name = str(s).strip()
+    return f"• {name}" if name else ""
 
 
 def _footage_line(c):
-    """A news clip's credit (CC BY / BY-SA need attribution; public domain gets it as courtesy)."""
+    """A news clip's credit: who made it, the licence and where it is (CC BY / BY-SA need attribution; public
+    domain gets it as courtesy). YouTube footage keeps its short address, as in the news posts."""
     who = (c.get("by") or "").strip()
-    lic = (c.get("license") or "").strip()
     url = (c.get("url") or "").strip()
-    head = " · ".join(x for x in (who, lic) if x)
-    return f"• {head} — {url}" if url and head else (f"• {head or url}" if (head or url) else "")
+    where = "Wikimedia Commons" if "wikimedia.org" in url else re.sub(r"^https?://(www\.)?", "", url)[:60]
+    rest = ", ".join(x for x in ((c.get("license") or "").strip(), where) if x)
+    return f"• {who or 'Footage'} ({rest})" if rest else (f"• {who}" if who else "")
 
 
-def build_post_text(post, footage=None, music=""):
-    """Assemble the Facebook caption: hook -> body -> clickable sources -> footage credits -> CTA -> hashtags."""
+def _photo_line(photos):
+    """One line crediting the licensed and official photos (CC BY / BY-SA ask for it; public domain needs none)."""
+    names = [f"{str(c.get('by') or 'Wikimedia Commons').strip()[:60]} ({c['license']})" for c in photos or []
+             if re.match(r"CC(?!0)|official", str(c.get("license") or ""), re.I)]
+    return "📷 Photos in the video: " + ", ".join(dict.fromkeys(names)) if names else ""
+
+
+def build_post_text(post, footage=None, music="", photos=None):
+    """Assemble the Facebook caption: hook -> body -> question -> sources by name -> credits -> CTA -> hashtags."""
     caption = (post.get("caption") or "").strip()
     body = (post.get("body") or "").strip()
     sources = post.get("sources") or []
@@ -52,18 +62,23 @@ def build_post_text(post, footage=None, music=""):
     hashtags = post.get("hashtags") or ["#GreaterNews", "#Ghana", "#Explainer"]
 
     parts = [caption, body]
+    question = (post.get("question") or "").strip()
+    if question:   # above the sources, where people still read; a news post ends with one too
+        parts.append(f"💬 {question}")
     src_lines = [ln for ln in (_source_line(s) for s in sources) if ln]
     if src_lines:
-        parts.append("🔗 Sources\n" + "\n".join(src_lines))
+        parts.append("📚 Sources\n" + "\n".join(src_lines))
     foot_lines = list(dict.fromkeys(ln for ln in (_footage_line(c) for c in (footage or [])) if ln))
     if foot_lines:
         parts.append("🎥 Footage\n" + "\n".join(foot_lines))
+    if _photo_line(photos):
+        parts.append(_photo_line(photos))
     if music:
         parts.append("🎵 Music: " + music)   # CC BY tracks ask for this credit
     if cta:
         parts.append(cta)
     if hashtags:
-        parts.append(" ".join(hashtags))
+        parts.append(" ".join(hashtags[:5]))   # Meta: no more than five
     return "\n\n".join(p for p in parts if p)
 
 
@@ -76,11 +91,12 @@ def main(spec_path):
         sys.exit(1)
 
     credits_path = os.path.join(ROOT, "content", "deep-dive", f"{slug}_credits.json")
-    footage, music = [], ""
+    footage, music, photos = [], "", []
     if os.path.exists(credits_path):   # written by deep_dive_build.py: news clips and the music bed
         saved = json.load(open(credits_path, encoding="utf-8")) or {}
         footage, music = saved.get("footage") or [], str(saved.get("music") or "")
-    text = build_post_text(spec.get("post", {}), footage, music)
+        photos = saved.get("photos") or []
+    text = build_post_text(spec.get("post", {}), footage, music, photos)
 
     item = {"platform": "facebook", "status": "pending", "video": video_rel, "text": text}
     cover_rel = f"deep-dive/{slug}_cover.png"   # the build's cover card -> the video's thumbnail

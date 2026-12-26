@@ -11,7 +11,7 @@ import type { CommandMode, LiveFeedState, PostedLogEntry, StoryCategory, StoryDr
 import StepHead, { Panel } from './ui/StepHead';
 import { usePostedLog } from './usePostedLog';
 
-const APP_VERSION = '2.7.0';
+const APP_VERSION = '2.8.0';
 // The GreaterNews helper on this PC (scripts/resolver.py) — holds the Claude key for one-click drafting.
 const CLAUDE_HELPER = 'http://localhost:5199';
 const today = new Date().toISOString().slice(0, 10);
@@ -167,7 +167,7 @@ function countSources(primary: string, backups: string) {
 
 /** What the build knows about its optional services (see vite-env.d.ts). */
 const hostedProxy = Boolean(import.meta.env.VITE_TTS_PROXY_URL);
-const webImageSearch = Boolean(import.meta.env.VITE_SERPER_API_KEY || (import.meta.env.VITE_GOOGLE_CSE_KEY && import.meta.env.VITE_GOOGLE_CSE_CX));
+const webImageSearch = Boolean(hostedProxy || import.meta.env.VITE_SERPER_API_KEY || (import.meta.env.VITE_GOOGLE_CSE_KEY && import.meta.env.VITE_GOOGLE_CSE_CX));
 
 /** "26 Nov 2026, 5:47 am" → ["5:47 am", "26 Nov 2026"] for the stat tile. */
 function splitRefresh(value: string): [string, string] {

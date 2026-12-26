@@ -235,9 +235,12 @@ def page_html():
 def research_prompt(topic, length="auto"):
     """The Deep Dive research brief for the claude CLI -> (slug, prompt)."""
     slug = re.sub(r"[^a-z0-9]+", "-", topic.lower()).strip("-")[:40] or "deep-dive"
-    # Each chapter is ~10-12s of voice, so the chapter count sets the running time.
-    short = ("5 to 7 chapters (about 60-90 seconds) that arc: hook, why it matters to Ghanaians (when a "
-             "source supports it), what/where, why now, the numbers, what's next")
+    # Each chapter is ~10-12s of voice, so the chapter count sets the running time. Over 15 Deep Dives the
+    # length was 4.3s + 0.44s a word, never more than 7.5s off: 165 words stay under the 90 seconds Facebook
+    # allows a Reel, which is what it shows to people who don't follow the page yet.
+    short = ("6 or 7 chapters and at most 165 words in all of them together (about 75 seconds; it must stay under "
+             "90) that arc: hook, why it matters to Ghanaians (when a source supports it), what/where, why now, "
+             "the numbers, what's next")
     long_ = ("9 to 13 chapters (about 2-3 minutes) for a big, multi-part story: hook, why it matters to "
              "Ghanaians and Africans (when a source supports it), background, the key moments in order, "
              "who the players are, the numbers, reactions, what's next")
@@ -253,16 +256,17 @@ def research_prompt(topic, length="auto"):
         f"Africa angle ONLY if a source states a concrete link (never invent one or close on 'what it means for Ghana' without it), timeline, key facts (each with a source), the numbers, what's next, "
         f"and a numbered References list with URLs. (2) content/deep-dive/spec.json with EXACTLY this shape: "
         f'{{"slug":"{slug}","captions":"highlight","music":"generated","voice":"groq","groq_voice":"hannah",'
-        f'"cover":{{"headline":"6-9 word Title Case card headline","highlight":"2-4 words of it to colour gold",'
+        f'"cover":{{"headline":"6-9 word Title Case card headline; when its main claim or figure rests on one outlet, start with that outlet, e.g. FT: ...","highlight":"2-4 words of it to colour gold",'
         f'"subline":"one short sentence of context, under 16 words",'
         f'"points":["2 or 3 key facts for the lower half of the cover, each \'[LABEL] short fact\' with a 1-2 word '
         f'ALL-CAPS label and at most 7 words, e.g. \'[THE TOLL] 122 bodies found so far\'; never repeat the headline"],'
-        f'"query":"a concrete image search for the cover photo naming the real subject"}},'
+        f'"query":"the cover photo: one person, place, building or object from the story that a free photo library has, never an event"}},'
         f'"post":{{"caption":"a punchy 1-2 sentence hook","body":"2-3 lines of the key facts",'
+        f'"question":"one question of at most 10 words that anyone can answer from their own life",'
         f'"sources":[{{"name":"Outlet (what it backs)","url":"https://real-url-from-your-research"}}],'
         f'"cta":"Follow GreaterNews - news you can trust.","hashtags":["#GreaterNews","#Ghana","#Explainer"]}},'
         f'"chapters":[{{"say":"one spoken sentence ~18-26 words, facts only","visual":{{"type":"broll, still or clip",'
-        f'"query":"a concrete Pexels/Google image subject"}}}}]}}. {length_rule} '
+        f'"query":"a concrete subject for a free photo or stock-video library"}}}}]}}. {length_rule} '
         f"Chapter 1 is the hook and decides whether people keep watching: if the story touches Ghanaians "
         f"(prices, the cedi, fuel, jobs, school, health, travel, Ghanaians abroad, cocoa or gold) and a source "
         f"supports it, open with THAT effect; otherwise open with the most striking fact or speak to the "
@@ -270,8 +274,10 @@ def research_prompt(topic, length="auto"):
         f"Keep every 'say' to ONE sentence of at most 26 words (the voice engine takes short lines). "
         f"Facts only from your sources. "
         f"Write numbers and dates in 'say' as WORDS (e.g. 'one-nil', 'June twenty-fourth') so the voice reads "
-        f"them right; captions turn them into digits. 'still' queries are Google image searches that name the "
-        f"real subject; 'broll' queries are generic Pexels stock-VIDEO searches that must literally show what "
+        f"them right; captions turn them into digits. Give a little-known organisation its full name in 'say', then call "
+        f"it 'the centre' or 'the group': the voice misreads abbreviations such as CREA (IMF, ECOWAS or NDC are fine). 'still' queries name ONE real person, place, building or "
+        f"organisation that Wikipedia or Wikimedia Commons has a photo of, e.g. 'Jensen Huang' or 'Bank of Ghana' "
+        f"(photos of a news event belong to agencies and can't be used); 'broll' queries are generic Pexels stock-VIDEO searches that must literally show what "
         f"is said (never name a person or place in a broll query; use a still for anything specific). "
         f"People watch moving pictures far more than photos: make at least TWO THIRDS of the chapters "
         f"'clip' or 'broll', and use 'still' only for a specific person, document, map or place. "
@@ -341,7 +347,8 @@ DD_SPEC_SCHEMA = {"type": "object", "properties": {
         "caption": {"type": "string"}, "body": {"type": "string"},
         "sources": {"type": "array", "items": {"type": "object", "properties": {
             "name": {"type": "string"}, "url": {"type": "string"}}}},
-        "cta": {"type": "string"}, "hashtags": {"type": "array", "items": {"type": "string"}}}},
+        "cta": {"type": "string"}, "question": {"type": "string"},
+        "hashtags": {"type": "array", "items": {"type": "string"}}}},
     "chapters": {"type": "array", "items": {"type": "object", "properties": {
         "say": {"type": "string"},
         "visual": {"type": "object", "properties": {"type": {"type": "string"}, "query": {"type": "string"}}}}}}},

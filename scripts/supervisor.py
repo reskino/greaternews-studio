@@ -131,26 +131,30 @@ def slide_indices(card, captions):
     return out
 
 
-def video_frames(path, duration, count=10, width=170):
-    """`count` frames spread through the video, side by side in one image (for the editor review)."""
+def video_frames(path, duration, count=10, width=170, times=None):
+    """`count` frames spread through the video (or one at each of `times`), side by side in one image (for the
+    editor review)."""
     from PIL import Image
     frames = []
-    for i in range(count):
-        t = max(0.5, duration * (i + 0.5) / count)
+    for t in times or [max(0.5, duration * (i + 0.5) / count) for i in range(count)]:
+        frame = None
         try:
             p = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1",
                                 "-vf", f"scale={width}:-2", "-f", "image2pipe", "-vcodec", "png", "-"],
                                capture_output=True, timeout=60, creationflags=NO_WINDOW)
             if p.stdout:
-                frames.append(Image.open(io.BytesIO(p.stdout)).convert("RGB"))
+                frame = Image.open(io.BytesIO(p.stdout)).convert("RGB")
         except Exception:
-            continue
-    if not frames:
+            pass
+        if frame or times:   # with `times` a failed frame leaves a gap, so the rest keep their numbers
+            frames.append(frame)
+    if not any(frames):
         return None
-    h = max(f.size[1] for f in frames)
+    h = max(f.size[1] for f in frames if f)
     sheet = Image.new("RGB", (width * len(frames) + 6 * (len(frames) - 1), h), (40, 40, 40))
     for i, f in enumerate(frames):
-        sheet.paste(f, (i * (width + 6), 0))
+        if f:
+            sheet.paste(f, (i * (width + 6), 0))
     return sheet
 
 
@@ -420,7 +424,7 @@ def rerender(label, slugs, log):
     try:
         p = subprocess.run([PY, os.path.join(ROOT, "scripts", "render_assets.py"), label, "--only", ",".join(slugs)],
                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=2700, creationflags=NO_WINDOW)
+                           timeout=3300, creationflags=NO_WINDOW)
         for line in (p.stdout or "").splitlines():
             if "photo via" in line or "NO PHOTO" in line or "✗" in line:
                 log(f"  {line.strip()[:160]}")
@@ -441,8 +445,8 @@ Check each post:
 1. PHOTO: is there a real photo? Does it show the story's actual subject (the right person, team, place or institution), or at least a fair, non-misleading illustration of it? Flag a wrong subject (e.g. a power station for a story about the NPP political party; a men's team for a women's team story; a different person), an outlet logo or generic site banner used as the photo, watermarks, and anything unsafe (victims, bodies, injured people, children in crime stories). Be strict: a stock-style photo of random, identifiable members of the public (e.g. two people holding cash for a salaries story) is NOT acceptable: set photo_wrong and suggest the institution, place or named person instead.
 2. CARD TEXT: readable, not cut off or overlapping, spelled right, consistent with the caption (names, numbers, scores, dates).
 3. CAPTION: complete, no leftover placeholders or instructions to the editor, no contradictions with the card, a source is credited.
-4. VIDEO FRAMES (when given): text readable, no blank or broken frames. The small gold chip above each caption (THE STORY, THE REASON, WHAT'S NEXT...) is a section label by design, not placeholder text.
-5. VIDEO SLIDE PHOTOS (when frames are given): each slide's framed photo must show that slide's subject, or a fair illustration of it. Put in bad_slides the caption text (as you read it on the frame) of every slide whose picture is unrelated or misleading, and in slide_reasons, in the same order, a few words on what that picture shows instead (e.g. 'US dollars, not cedis'): random people or a stock photo that doesn't fit, the wrong person, a different country's scene, another outlet's logo or watermark, an infographic or screenshot from another outlet. Slides with no picture (text over a blurred background) are not wrong pictures: never list them. Generic stock footage (no label) is fine when it literally shows what that slide's line describes (a fire, a laboratory, fuel pumps, a stadium crowd); flag it when it shows something else, the wrong country, or random people who would be taken for the people in the story. Licensed news footage (listed in the post details as real footage from a named newsroom, e.g. 3News, Creative Commons) is real footage of the story: that newsroom's small logo is allowed. Flag it only when it shows something other than the slide's subject, or dead or injured people.
+4. VIDEO FRAMES (when given): text readable, no blank or broken frames. The small gold chip above each caption (THE STORY, THE REASON, WHAT'S NEXT...) is a section label by design, not placeholder text. The live captions of the voice come in three designs that take turns: words on a dark panel, a gold box on the word being said, or a two-line phrase whose words light up as they are said (the ones still to come are grey). All three are by design.
+5. VIDEO SLIDE PHOTOS (when frames are given): each slide's framed photo must show that slide's subject, or a fair illustration of it. Put in bad_slides the caption text (as you read it on the frame) of every slide whose picture is unrelated or misleading, and in slide_reasons, in the same order, a few words on what that picture shows instead (e.g. 'US dollars, not cedis'): random people or a stock photo that doesn't fit, the wrong person, a different country's scene, another outlet's logo or watermark, an infographic or screenshot from another outlet. Slides with no picture (text over a blurred background) are not wrong pictures: never list them. Slides listed in the post details as reused pictures (the story's own main photo or other slide pictures shown again as a split screen, zoom or pan) are by design: never list them either. Generic stock footage (no label) is fine when it literally shows what that slide's line describes (a fire, a laboratory, fuel pumps, a stadium crowd); flag it when it shows something else, the wrong country, or random people who would be taken for the people in the story. Licensed news footage (listed in the post details as real footage from a named newsroom, e.g. 3News, Creative Commons) is real footage of the story: that newsroom's small logo is allowed. Flag it only when it shows something other than the slide's subject, or dead or injured people.
 
 Verdicts: "ok" = publish. "warn" = publish, but tell the editor about a small issue. "hold" = do NOT publish. Use hold only for problems that would embarrass the page or mislead readers: no photo; a wrong-subject or unsafe photo; text cut off or unreadable; card and caption about different stories or contradicting each other; placeholder or instruction text.
 If the photo is missing or wrong, set photo_wrong true and give 2-4 better photo subjects that a Wikipedia/Commons or news image search would find (most specific first). Keep each problem to one short sentence."""
@@ -486,6 +490,15 @@ def licensed_footage_line(report):
             f"{', '.join(who) or 'a newsroom'} (YouTube, Creative Commons, credited in the caption).")
 
 
+def reused_slides_line(report):
+    """'Slides 3, 4 show this story's own pictures again ...' for the editor, or ''."""
+    slides = [str(i + 1) for i, b in enumerate((report or {}).get("beats") or []) if b.get("kind") in ("main", "reuse")]
+    if not slides:
+        return ""
+    return (f"Reused pictures on slide(s) {', '.join(slides)}: this story's own main photo or other slide "
+            f"pictures shown again (split screen, zoom or pan) because nothing new fitted - by design.")
+
+
 def build_review_packet(label, stories):
     """Per story: the text block for Claude and one image (card, or the video's frame strip)."""
     from PIL import Image
@@ -503,6 +516,7 @@ def build_review_packet(label, stories):
                  + (f" (search \"{photo.get('query')}\")" if photo.get("query") else "")
                  + (f", {photo.get('credit')}" if photo.get("credit") else ""),
                  licensed_footage_line(report),
+                 reused_slides_line(report),
                  "Facebook caption:", (fb.get("text") or "").strip() if fb else "(none)"]
         if xi:
             lines += ["X post:", (xi.get("text") or "").strip()]
@@ -628,7 +642,8 @@ def beat_entries(label, slug):
 
 
 def beat_kinds(label, slug):
-    """What each video slide showed, from the render report: 'clip', 'news', 'photo', 'broll' or 'none'."""
+    """What each video slide showed, from the render report: 'clip', 'news', 'photo', 'broll', 'main' (the
+    card's main photo), 'reuse' (the story's pictures again with an effect) or 'none' (text)."""
     return [b.get("kind") for b in beat_entries(label, slug)]
 
 
@@ -701,19 +716,27 @@ def pin_slides(label, card, skip=()):
     n = max(len(card.get("scenes") or []), len(card.get("photoQueries") or []))
     queries = (list(card.get("photoQueries") or []) + [""] * n)[:n]
     brolls = (list(card.get("brollQueries") or []) + [""] * n)[:n]
+    def first(query, old):   # the subject shown, then the writer's other options as backups
+        return " | ".join([query] + [x for x in _alternatives(old) if x.lower() != query.lower()])
     for i, b in enumerate(beats[:n]):
         query, key = str(b.get("query") or "").strip(), str(b.get("key") or "")
         if i in skip or not query or key.startswith(("own:", "news:")):
             continue
         if b.get("kind") == "broll" or key.startswith("pxp:"):   # stock: no named photo before it
-            queries[i], brolls[i] = "", query
+            queries[i], brolls[i] = "", first(query, brolls[i])
         elif b.get("kind") in ("photo", "clip"):
-            queries[i] = query
+            queries[i] = first(query, queries[i])
     card["photoQueries"], card["brollQueries"] = queries, brolls
+    # The main photo too, when it was the renderer's stock last try: a re-render keeps it (Dec 25 the
+    # Pakistan card lost its stock photo on a re-render and the story was held for having none).
+    shown = (_load_json(os.path.join(CONTENT, label, "assets", f"{card.get('slug')}.render.json"), {}).get("photo") or {})
+    if shown.get("source") == "stock" and shown.get("query"):
+        card["photoStock"] = shown["query"]
 
 def text_slides(label, card, idx):
-    """The last resort for slides whose pictures kept failing: they stay text slides (a wrong picture is
-    worse than none), and what they showed is never used again."""
+    """The last resort for slides whose pictures kept failing: no new search for them; they show the main
+    photo or the story's other pictures again with an effect (videoScenes.planBeats; text only when the
+    video has no picture at all), and what they showed is never used again."""
     beats = beat_entries(label, card.get("slug"))
     rejected = list(card.get("rejectedPictures") or [])
     for i in idx:
@@ -747,10 +770,12 @@ def flagged_slides(label, card, v, log, again=False):
 
 
 def empty_slides(label, card):
-    """Video slides that went out as text although nothing forced them to (no picture was found)."""
+    """Video slides with no picture of their own (text, the main photo again, or a reused picture with an
+    effect) although nothing forced that: no picture was found for them."""
     forced = set(card.get("textSlides") or [])
     n = len([s for s in card.get("scenes") or [] if str(s).strip()])
-    return [i for i, k in enumerate(beat_kinds(label, card.get("slug"))[:n]) if k == "none" and i not in forced]
+    return [i for i, k in enumerate(beat_kinds(label, card.get("slug"))[:n])
+            if k in ("none", "main", "reuse") and i not in forced]
 
 
 def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=print):
@@ -914,10 +939,11 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
                             it["video"] = None   # the card image goes out instead of the flawed video
         for slug, card in cards.items():
             if card.get("video") and any(slug_of(it) == slug for _i, it in pending):
-                gaps = empty_slides(label, card)
-                if gaps:
-                    f.add_story(slug, WARN, f"{len(gaps)} slide(s) found no fitting picture and show text only "
-                                            f"(slide {', '.join(str(i + 1) for i in gaps)})")
+                kinds = beat_kinds(label, slug)
+                text_only = [i for i, k in enumerate(kinds) if k == "none"]
+                if text_only:
+                    f.add_story(slug, WARN, f"{len(text_only)} slide(s) show text only: the video has no picture "
+                                            f"to reuse (slide {', '.join(str(i + 1) for i in text_only)})")
         for slug, v in verdicts.items():
             for msg in v.get("problems", [])[:3]:
                 f.add_story(slug, HOLD if v.get("verdict") == "hold" else WARN, f"editor: {msg}")
@@ -957,14 +983,15 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
 def review_deep_dive(slug, *, ai=True, log=print):
     """The same duty-editor check for a Deep Dive before it is scheduled (deep_dive_auto.py calls it
     after its own build gate). A failing Deep Dive is marked held in its queue.
-    Returns (held_reasons, warnings, engine)."""
+    Returns (held_reasons, warnings, engine, repairs): repairs = {chapter number (0 = the cover): the
+    editor's reason} for pictures that are wrong, which deep_dive_auto.py replaces and rebuilds once."""
     label = f"deepdive_{slug}"
     qpath = os.path.join(CONTENT, f"queue_{label}.json")
     queue = _load_json(qpath, {"items": []})
     pending = [it for it in queue.get("items", []) if it.get("status", "pending") == "pending"]
     if not pending:
-        return [], [], "nothing pending"
-    holds, warns, engine = [], [], "not run"
+        return [], [], "nothing pending", {}
+    holds, warns, engine, repairs = [], [], "not run", {}
     item = pending[0]
     text = item.get("text") or ""
     video = os.path.join(CONTENT, item.get("video") or "")
@@ -985,25 +1012,44 @@ def review_deep_dive(slug, *, ai=True, log=print):
             path = os.path.join(review_dir, f"{slug}_cover.jpg")
             open(path, "wb").write(data)
             images.append(("cover card (the video's thumbnail)", path, data))
-        sheet = video_frames(video, probe_video(video)["duration"], count=8, width=170)
-        if sheet:
-            data = _jpeg(sheet, 1400)
-            path = os.path.join(review_dir, f"{slug}_video.jpg")
-            open(path, "wb").write(data)
-            images.append(("video frames, start to end", path, data))
+        chapters = _load_json(os.path.join(CONTENT, "deep-dive", f"{slug}_credits.json"), {}).get("chapters") or []
+        # Five chapters to a strip, so each frame is big enough to see who or what is in it.
+        for first in range(0, len(chapters[:15]) or 1, 5):
+            group = chapters[first:first + 5]
+            sheet = video_frames(video, probe_video(video)["duration"], count=8, width=250 if group else 170,
+                                 times=[c["t"] for c in group] or None)
+            if sheet:
+                data = _jpeg(sheet, 1400)
+                path = os.path.join(review_dir, f"{slug}_video{first // 5 + 1}.jpg")
+                open(path, "wb").write(data)
+                images.append((f"chapters {first + 1} to {first + len(group)}, left to right" if group
+                               else "video frames, start to end", path, data))
+        listing = "\n".join(f"{n}. {c.get('line')} [picture asked for: {c.get('query')}]" for n, c in enumerate(chapters[:15], 1))
         packet = [{"id": slug, "images": images,
                    "text": f"POST id={slug}\nA longer explainer video (Deep Dive) with narration and chapter "
-                           f"pictures.\nFacebook caption:\n{text.strip()}"}]
+                           f"pictures.\nFacebook caption:\n{text.strip()}"
+                           + (f"\n\nThe strips show one frame of each of these chapters, in order:\n{listing}\nFor this video, put the "
+                              "chapter NUMBERS (such as \"4\") of wrong pictures in bad_slides, each with its reason in "
+                              "slide_reasons in the same order: the wrong person or place, a map, chart or logo of another "
+                              "outlet, a picture that has nothing to do with the chapter's line, or the same scene as an "
+                              "earlier chapter (name the later one)." if listing else "")}]
         verdicts, engine = ai_review(label, packet, log)
         v = verdicts.get(slug) or {}
         for msg in v.get("problems", [])[:4]:
             (holds if v.get("verdict") == "hold" else warns).append(f"editor: {msg}")
+        reasons = v.get("slide_reasons") or []
+        for k, said in enumerate(v.get("bad_slides") or []):
+            n = re.search(r"\d+", str(said))
+            if n and 1 <= int(n.group(0)) <= len(chapters):
+                repairs[int(n.group(0))] = str(reasons[k]).strip()[:200] if k < len(reasons) else "wrong picture for this line"
+        if v.get("photo_wrong"):
+            repairs[0] = "; ".join(v.get("photo_subjects") or [])[:200]
     if holds:
         item["status"] = "held"
         item["heldReason"] = "; ".join(holds)[:400]
         item["heldAt"] = datetime.now().isoformat(timespec="seconds")
         _save_json(qpath, queue)
-    return holds, warns, engine
+    return holds, warns, engine, repairs
 
 
 def summary_lines(s, include_held=True):

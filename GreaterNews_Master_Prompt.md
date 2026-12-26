@@ -73,7 +73,7 @@ When I say **"Run GreaterNews"** or **"Daily run"**, do the following:
 For every selected story, produce ALL of the following, clearly separated:
 
 ### A. Facebook Post (main format)
-- Hook headline in CAPS or with an emoji lead
+- Hook headline with an emoji lead, written as a normal sentence, never in capitals (only a label such as UPDATE: or DEVELOPING: is in capitals)
 - 3–6 short sentences telling the full story
 - Source attribution line
 - 3–5 hashtags: always #GreaterNews, then #Ghana for Ghana stories, #Africa for African stories or #WorldNews for world stories, plus story-specific tags

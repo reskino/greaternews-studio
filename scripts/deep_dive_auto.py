@@ -18,7 +18,6 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -56,6 +55,49 @@ def _run(cmd, timeout):
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
+def repair_pictures(slug, repairs, log=print):
+    """Swap the pictures the editor turned down and build the video again (the voice comes from disk).
+    `repairs`: {chapter number, 0 = the cover: reason}. The finished video is kept if the rebuild fails."""
+    try:
+        shown = json.load(open(os.path.join(DD, f"{slug}_credits.json"), encoding="utf-8"))
+        spec = json.load(open(SPEC, encoding="utf-8"))
+        if spec.get("slug") != slug:
+            return False
+        for n, why in repairs.items():
+            if n == 0:
+                cover, better = spec.setdefault("cover", {}), [x.strip() for x in why.split(";") if x.strip()]
+                cover["reject"] = sorted({*(cover.get("reject") or []), (shown.get("cover") or {}).get("source") or ""} - {""})
+                if better:
+                    cover["query"] = better[0]
+            elif n <= min(len(spec["chapters"]), len(shown.get("chapters") or [])):
+                vis = spec["chapters"][n - 1]["visual"]
+                vis["reject"] = sorted({*(vis.get("reject") or []), shown["chapters"][n - 1].get("source") or ""} - {""})
+                vis["why"] = why
+                vis.pop("file", None)
+            log(f"deep dive: new picture for {'the cover' if n == 0 else f'chapter {n}'} ({why[:120]})")
+        json.dump(spec, open(SPEC, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    except (OSError, ValueError, KeyError) as e:
+        log(f"deep dive: picture repair skipped ({e})")
+        return False
+    files = [os.path.join(DD, f"{slug}{end}") for end in ("_9x16.mp4", "_cover.png", "_credits.json")]
+    for f in files:
+        if os.path.exists(f):
+            shutil.copy(f, f + ".before")
+    code, out = _run([PY, os.path.join(ROOT, "scripts", "deep_dive_build.py"), SPEC], timeout=2400)
+    ok = code == 0 and "Done: " in out and out.count("NO ASSET") <= 1
+    for f in files:
+        if os.path.exists(f + ".before"):
+            if ok:
+                os.remove(f + ".before")
+            else:
+                os.replace(f + ".before", f)
+    if not ok:
+        log("deep dive: the rebuild failed, the first version is kept: " + out.strip()[-160:])
+        return False
+    _run([PY, os.path.join(ROOT, "scripts", "deep_dive_publish.py"), SPEC], timeout=120)   # credits changed
+    return True
+
+
 def run(publish=True, log=print):
     from deep_dive_studio import curate, run_research, trending_stories
 
@@ -79,17 +121,16 @@ def run(publish=True, log=print):
     except (OSError, ValueError):
         pass
 
-    res = run_research(topic, "auto")
+    res = run_research(topic, "short")   # under 90 seconds, so it can go out as a Reel (publish.REEL_MAX_SECONDS)
     if not res.get("ok"):
         return {"ok": False, "error": f"research failed for '{topic}'", "topic": topic}
     slug = res["slug"]
     log(f"deep dive: researched ({res.get('engine')}) -> {slug}")
-    try:   # male and female anchors take turns by date (news_run.ANCHORS); a spec's own voice wins
+    try:   # always the lead voice, a woman's (owner, Dec 26: "the male voice should be out")
         import news_run
         s = json.load(open(SPEC, encoding="utf-8"))
-        if not s.get("groq_voice"):
-            s["groq_voice"] = news_run.anchor_voices()[date.today().toordinal() % 2]
-            json.dump(s, open(SPEC, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+        s["groq_voice"] = news_run.anchor_voices()[0]
+        json.dump(s, open(SPEC, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
         log(f"deep dive: voice {s['groq_voice']}")
     except (OSError, ValueError, ImportError) as e:
         log(f"deep dive: voice left as is ({e})")
@@ -101,7 +142,8 @@ def run(publish=True, log=print):
     has_cover = os.path.exists(os.path.join(DD, f"{slug}_cover.png"))
     spec = json.load(open(SPEC, encoding="utf-8"))
     result = {"topic": topic, "slug": slug, "title": (spec.get("cover") or {}).get("headline") or topic,
-              "duration": duration, "caption": (spec.get("post") or {}).get("caption", "")}
+              "duration": duration, "caption": (spec.get("post") or {}).get("caption", ""),
+              "anchor": spec.get("groq_voice")}   # for the scoreboard
     used = re.search(r"voice: every chapter read by the (\w+) voice", out)   # deep_dive_build's fallback line
     if used:
         result["voice"] = {"kokoro": "the usual voice failed, so the PC's own voice (Kokoro Heart) read it",
@@ -126,7 +168,11 @@ def run(publish=True, log=print):
     # The duty editor (scripts/supervisor.py) looks at the cover, the frames and the caption first.
     try:
         import supervisor
-        held, warns, engine = supervisor.review_deep_dive(slug, log=log)
+        held, warns, engine, repairs = supervisor.review_deep_dive(slug, log=log)
+        if repairs and repair_pictures(slug, repairs, log):   # one round: new pictures, same voice, looked at again
+            result["repaired"] = len(repairs)
+            result["duration"] = supervisor.probe_video(os.path.join(DD, f"{slug}_9x16.mp4")).get("duration") or duration
+            held, warns, engine, _left = supervisor.review_deep_dive(slug, log=log)
         result["review"] = engine
         if warns:
             result["notes"] = warns
@@ -142,7 +188,15 @@ def run(publish=True, log=print):
         item = {}
     if item.get("status") not in ("scheduled", "posted"):
         return {**result, "ok": False, "error": "built fine but scheduling on Facebook failed: " + out.strip()[-200:]}
-    return {**result, "ok": True, "scheduledFor": item.get("scheduledFor"), "postId": item.get("postId")}
+    said = ""
+    if item.get("format") != "reel":
+        said = f"Not a Reel ({result['duration']:.0f}s; the limit is 90s), so it mostly reaches followers."
+    elif item.get("coverSet") is False:
+        said = "Facebook didn't take the cover card: it shows a frame of the video instead."
+    if said:
+        result["notes"] = [said, *result.get("notes", [])]
+    return {**result, "ok": True, "scheduledFor": item.get("scheduledFor"), "postId": item.get("postId"),
+            "reel": item.get("format") == "reel"}
 
 
 if __name__ == "__main__":

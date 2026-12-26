@@ -1,5 +1,6 @@
-// GreaterNews proxy — a free Cloudflare Worker that holds the ElevenLabs + Groq keys server-side so
-// the studio can add voiceover AND draft video scripts from ANY device without exposing the keys.
+// GreaterNews proxy — a free Cloudflare Worker that holds the ElevenLabs, Groq, Claude and Serper keys
+// server-side so the studio can add voiceover, draft video scripts and search web photos from ANY device
+// without exposing the keys. It answers only pages on ALLOWED_ORIGIN.
 //
 // Deploy (Cloudflare dashboard → Workers & Pages → your Worker → Edit code → paste this → Deploy):
 //   Settings → Variables and Secrets:
@@ -11,13 +12,17 @@
 //     GROQ_TTS_MODEL    (Text)    canopylabs/orpheus-v1-english   (optional; this is the default)
 //     GROQ_TTS_VOICE    (Text)    diana   (optional; one of: autumn diana hannah austin daniel troy)
 //     GROQ_LLM_MODEL    (Text)    openai/gpt-oss-120b             (optional; tried first, then GROQ_LLM_MODELS)
+//     SERPER_API_KEY    (Secret)  your serper.dev key — the studio's web photo search
 //     ALLOWED_ORIGIN    (Text)    https://reskino.github.io
+//     STUDIO_PASSCODE   (Secret)  optional: any word or phrase; each device is asked for it once, so a
+//                                 stranger who finds the studio can't spend your voice allowance
 //   NOTE: the Groq voice (Orpheus) needs a one-time terms acceptance by the org admin at
 //   https://console.groq.com/playground?model=canopylabs/orpheus-v1-english before it will work.
 //
 // The studio calls it like:
 //   <worker-url>?text=...&voice=elevenlabs|groq          -> audio
-//   <worker-url>?mode=beats&headline=...&subline=...      -> {"beats":[...]}
+//   <worker-url>?mode=beats&headline=...&subline=...      -> {"scenes":[...]}
+//   <worker-url>?mode=images&q=...                        -> {"images":[...]}
 
 // Rich, few-shot drafting prompt (authored by Claude) so the free Groq model produces
 // broadcast-quality scripts. Keep in sync with src/videoBeats.ts and scripts/resolver.py.
@@ -146,9 +151,13 @@ export default {
         if (request.method === 'OPTIONS') {
             return new Response(null, { status: 204, headers: cors });
         }
-        // Basic anti-abuse: only serve browser requests from the studio's origin.
-        if (allowed.length && origin && !allowed.includes(origin)) {
+        // Only the studio's own pages: a browser always sends its origin with these requests, so one
+        // without it is a script. (It used to be let through, and could have spent the voice allowance.)
+        if (allowed.length && !allowed.includes(origin)) {
             return json(403, { error: 'forbidden origin' });
+        }
+        if (env.STUDIO_PASSCODE && request.headers.get('X-Studio-Pass') !== env.STUDIO_PASSCODE) {
+            return json(401, { error: 'passcode needed' });
         }
 
         const url = new URL(request.url);
@@ -191,6 +200,26 @@ export default {
             return json(200, { scenes });
         }
 
+        // ---- Web photo search (Google Images through serper.dev) ----
+        if (mode === 'images') {
+            if (!env.SERPER_API_KEY) {
+                return json(503, { error: 'SERPER_API_KEY not set on the worker' });
+            }
+            const q = (url.searchParams.get('q') || '').slice(0, 200).trim();
+            if (!q) {
+                return json(400, { error: 'missing q' });
+            }
+            const upstream = await fetch('https://google.serper.dev/images', {
+                method: 'POST',
+                headers: { 'X-API-KEY': env.SERPER_API_KEY, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ q, num: 10, gl: 'gh' }),
+            });
+            if (!upstream.ok) {
+                return json(502, { error: 'image search failed', status: upstream.status });
+            }
+            return json(200, { images: (await upstream.json()).images || [] });
+        }
+
         // ---- Text-to-speech ----
         const text = (url.searchParams.get('text') || '').slice(0, 2000).trim();
         if (!text) {
@@ -209,7 +238,7 @@ export default {
                 body: JSON.stringify({
                     model: env.GROQ_TTS_MODEL || 'canopylabs/orpheus-v1-english',
                     input: text,
-                    voice: voiceName || env.GROQ_TTS_VOICE || 'austin',
+                    voice: voiceName || env.GROQ_TTS_VOICE || 'hannah',
                     response_format: 'wav',
                 }),
             });

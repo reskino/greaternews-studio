@@ -146,9 +146,9 @@ VOICE_STOP = set("the a an and or of to in on at for by with from as is are was 
 def transcribe(audio, keys, filename="chunk.wav", mime="audio/wav"):
     """What the audio actually says (Groq whisper), or None when it can't be checked."""
     import requests
-    for key in keys[:2]:
+    for key in keys[:4]:   # one account may be at its limit for the minute
         try:
-            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", timeout=120,
+            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", timeout=60,
                               headers={"Authorization": f"Bearer {key}"},
                               files={"file": (filename, audio, mime)},
                               data={"model": "whisper-large-v3-turbo", "response_format": "text", "language": "en"})
@@ -189,9 +189,9 @@ def _key(word):
 def transcribe_words(audio, keys, filename="voice.wav", mime="audio/wav"):
     """Speech-to-text with each word's start time (Groq whisper): [(word, seconds)], or None."""
     import requests
-    for key in keys[:2]:
+    for key in keys[:4]:   # one account may be at its limit for the minute
         try:
-            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", timeout=120,
+            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions", timeout=60,
                               headers={"Authorization": f"Bearer {key}"},
                               files={"file": (filename, audio, mime)},
                               data=[("model", "whisper-large-v3-turbo"), ("response_format", "verbose_json"),
@@ -287,8 +287,8 @@ def align_starts(tokens, heard):
             j -= 1
     anchors.reverse()
     clean = []
-    for idx, t in anchors:   # times must only go forward
-        if not clean or t >= clean[-1][1]:
+    for idx, t in anchors:   # times must only go forward; two words at one time would start together
+        if not clean or t > clean[-1][1]:
             clean.append((idx, t))
     if len(clean) < max(2, n * 0.5):
         return None
@@ -310,15 +310,31 @@ def align_starts(tokens, heard):
     return starts
 
 
+def heard_pieces(heard):
+    """The heard words the way they are spoken, each with its own time. Speech-to-text gives some words together
+    ("hit $6.37") with one time: their pieces share the time up to the next word by length."""
+    out = []
+    for i, (word, t) in enumerate(heard):
+        pieces = speakable(word).split()
+        weights = [len(_key(p)) + 2 for p in pieces]
+        total, before = sum(weights), 0
+        room = 0.08 * total   # as long as saying them takes; the rest of the gap is a pause
+        if i + 1 < len(heard):
+            room = max(0.0, min(room, heard[i + 1][1] - t))
+        for piece, weight in zip(pieces, weights):
+            out.append((piece, t + room * before / total))
+            before += weight
+    return out
+
+
 def word_starts(audio, text, keys, filename="voice.wav", mime="audio/wav"):
     """When each word of `text` starts in its voiced audio (the voice said speakable(text)), in
     seconds, from speech-to-text. None when it can't be worked out."""
     heard = transcribe_words(audio, keys, filename, mime)
     if not heard:
         return None
-    expanded = [(piece, t) for w, t in heard for piece in speakable(w).split()]
     spoken = speakable(text).split()
-    starts = align_starts(spoken, expanded)
+    starts = align_starts(spoken, heard_pieces(heard))
     if starts is None:
         return None
     return [starts[j] for j in token_map(text.split(), spoken)]
@@ -355,4 +371,10 @@ if __name__ == "__main__":
     ok = got == want
     bad += not ok
     print(("ok  " if ok else "FAIL"), "token_map ->", got)
+    # "hit $6.37" comes back as one word: "six" must still start after "hit", and before "billion"
+    heard = [("bill", 1.6), ("hit $6.37", 1.86), ("billion", 3.38), ("in", 3.94)]
+    times = align_starts("bill hit six point three seven billion in".split(), heard_pieces(heard))
+    ok = all(b - a > 0.1 for a, b in zip(times, times[1:])) and times[1] == 1.86 and times[6] == 3.38
+    bad += not ok
+    print(("ok  " if ok else "FAIL"), "words heard together ->", [round(t, 2) for t in times])
     print("all ok" if not bad else f"{bad} failed")

@@ -113,7 +113,7 @@
             </div>
             <div class="gn-actions"><span class="gn-small gn-muted">Length</span>
               <div class="gn-seg" id="lengthSeg">
-                <button data-v="auto" class="is-on is-gold">As the story needs</button><button data-v="short">Short · 60–90s</button><button data-v="long">Long · 2–3 min</button>
+                <button data-v="auto" class="is-on is-gold">As the story needs</button><button data-v="short">Short · about 75s, posts as a Reel</button><button data-v="long">Long · 2–3 min</button>
               </div>
             </div>
           </div>
@@ -155,7 +155,7 @@
             <div class="gn-grid-4">
               <div class="gn-field"><label class="gn-label" for="voice">Voice</label><select class="gn-select" id="voice"><option value="elevenlabs">ElevenLabs (word-accurate)</option><option value="groq">Groq (free)</option></select></div>
               <div class="gn-field"><label class="gn-label" for="groq_voice">Groq voice</label><select class="gn-select" id="groq_voice"><option>hannah</option><option>autumn</option><option>diana</option><option>austin</option><option>daniel</option><option>troy</option></select></div>
-              <div class="gn-field"><label class="gn-label" for="captions">Captions</label><select class="gn-select" id="captions"><option value="highlight">Highlight box</option><option value="word">Word-by-word</option></select></div>
+              <div class="gn-field"><label class="gn-label" for="captions">Captions</label><select class="gn-select" id="captions"><option value="highlight">Take turns (automatic)</option><option value="panel">Dark panel</option><option value="pill">Gold box</option><option value="phrase">Whole phrase</option><option value="word">One word at a time</option></select></div>
               <div class="gn-field"><label class="gn-label" for="music">Music</label><select class="gn-select" id="music"><option value="generated">Generated pad</option><option value="">None</option></select></div>
             </div>
           </div>
@@ -183,7 +183,7 @@
         <section class="gn-card dd-section" id="post">
           <div class="gn-card__head">
             <div><span class="gn-eyebrow">Step 5 · Facebook post</span><h2 class="gn-h2">Caption, facts and sources</h2>
-              <p class="gn-sub">Hook → key facts → clickable sources → footage credits → call to action → hashtags.</p></div>
+              <p class="gn-sub">Hook → key facts → sources by name (links stay in the brief) → footage credits → call to action → up to 5 hashtags.</p></div>
           </div>
           <div class="gn-grid-2" style="align-items:start">
             <div class="gn-grid">
@@ -367,10 +367,11 @@ function collect() {
 }
 function postPreview() {
   const p = collect().post; const parts = [p.caption, p.body];
-  const src = p.sources.map(s => s.url ? `• ${s.name} — ${s.url}` : `• ${s.name}`).filter(x => x.trim() !== '•');
-  if (src.length) parts.push('🔗 Sources\n' + src.join('\n'));
+  // The post names each outlet without its link: Facebook shows captions with links to fewer people.
+  const src = p.sources.map(s => `• ${s.name}`).filter(x => x.trim() !== '•');
+  if (src.length) parts.push('📚 Sources\n' + src.join('\n'));
   if (p.cta) parts.push(p.cta);
-  parts.push((p.hashtags.length ? p.hashtags : ['#GreaterNews', '#Ghana', '#Explainer']).join(' '));
+  parts.push((p.hashtags.length ? p.hashtags : ['#GreaterNews', '#Ghana', '#Explainer']).slice(0, 5).join(' '));
   $('postPreview').textContent = parts.filter(Boolean).join('\n\n') || 'Your post text will appear here.';
 }
 ['caption', 'body', 'sources', 'cta', 'hashtags'].forEach(id => $(id).addEventListener('input', postPreview));

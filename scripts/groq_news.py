@@ -40,7 +40,7 @@ from html import unescape
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from groq_client import USAGE, GroqUnavailable, extract_json, groq_json, groq_research, text_models  # noqa: E402
 from supervisor import jaccard, recent_posts, tokens, x_length  # noqa: E402
-from groq_blueprint import BLUEPRINT, example_for, lessons_text  # noqa: E402
+from groq_blueprint import BLUEPRINT, example_for, lessons_text, normal_first_line  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTENT = os.path.join(ROOT, "content")
@@ -454,12 +454,23 @@ GROUP_SCHEMA = {"type": "object", "properties": {"stories": {"type": "array", "i
     "required": ["stories"]}
 
 
+def _audience():
+    """What viewers did with the latest videos (scoreboard.py), for the line-up. '' until there's enough."""
+    try:
+        import scoreboard
+        note = scoreboard.audience_note()
+    except Exception as e:
+        print(f"groq news: no audience note ({str(e)[:60]})", file=sys.stderr)
+        return ""
+    return "\n\n" + note if note else ""
+
+
 def group_and_pick(items, slot, covered, log, n):
     listing = "\n".join(f"[{i}] {it['bucket']} | {it['source']} | {it['date']} | {it['title']}" for i, it in enumerate(items))
     data = groq_json(
         f"You are the GreaterNews duty editor choosing the {slot} line-up for Ghanaians at home and abroad.",
         "Headlines from Google News (id | bucket | outlet | age | headline):\n" + listing +
-        "\n\nAlready covered, skip these stories:\n" + "\n".join(f"- {h}" for h in covered[-30:]) +
+        "\n\nAlready covered, skip these stories:\n" + "\n".join(f"- {h}" for h in covered[-30:]) + _audience() +
         f"\n\nGroup the headlines that report the SAME story. Then rank up to {n} stories, strongest first (the first "
         "leads the day and gets a video). Daily mix: world 2 (biggest global stories, Africa included), Ghana politics 1-2, business 1, sport 1, entertainment or tech optional. "
         "Stories carried by 2+ different outlets OTHER THAN 3News first (a "
@@ -656,9 +667,9 @@ CARD_RULES = """CARD (the "card" object):
 
 VIDEO_RULES = """You write the script for a GreaterNews short vertical news video, from verified facts only.
 - scenes: 4 to 5 on-screen captions in order. Each is an ALL-CAPS section label in brackets AND a caption of 3-6 words, e.g. "[THE STORY] BoG admits GH¢5 note error". Never the label alone, never a full sentence.
-- hook: the line the voice says FIRST, over the headline card (at most 14 words), instead of reading the headline aloud. It decides whether people keep watching, so write it to grab a Ghanaian viewer in the first three seconds. If the story touches Ghanaians (prices, the cedi, fuel, jobs and pay, school, health, travel and visas, Ghanaians abroad, cocoa or gold, ECOWAS) and the verified facts support it, LEAD with that effect, e.g. 'Ghana's fuel prices follow crude oil, and crude just jumped above ninety dollars.' Otherwise lead with the most striking fact in plain words, or speak to the viewer directly, e.g. 'Government workers, check your bank accounts today.' Never just repeat the headline; never invent a Ghana link; no clickbait; never a question the video does not answer.
-- narration: one fuller spoken sentence per scene (15-22 words; at most 100 words in all, so the video runs 40-55 seconds), same order, that tells the story. When the story affects Ghanaians, say how in the FIRST or second line, never only at the end. Only the verified facts; no hashtags; NO sign-off and no closing question (never "Follow GreaterNews" or "News you can trust": the video adds those itself).
-- question: the line the voice says at the END, before the sign-off; it is also shown on the last slide. ONE short question (at most 14 words) that makes viewers want to comment, then "Tell us in the comments.", e.g. "Has your December salary arrived yet? Tell us in the comments." For tragedy: "Share your condolences in the comments."
+- hook: the line the voice says FIRST, over the headline card (at most 14 words), instead of reading the headline aloud. It decides whether people keep watching, so write it to grab a Ghanaian viewer in the first three seconds. If the story touches Ghanaians (prices, the cedi, fuel, jobs and pay, school, health, travel and visas, Ghanaians abroad, cocoa or gold, ECOWAS) and the verified facts support it, LEAD with that effect, e.g. 'Ghana's fuel prices follow crude oil, and crude just jumped above $90.' Otherwise lead with the most striking fact in plain words, or speak to the viewer directly, e.g. 'Government workers, check your bank accounts today.' Never just repeat the headline; never invent a Ghana link; no clickbait; never a question the video does not answer.
+- narration: one fuller spoken sentence per scene (about 17 words each with 5 scenes, 20 with 4; at most 85 words in all, because the hook and the closing question are read on top of it and the video must run 40-55 seconds), same order, that tells the story. When the story affects Ghanaians, say how in the FIRST or second line, never only at the end. Only the verified facts; no hashtags; numbers from 10 up as digits with their sign, in the hook too ('18 charges', 'GH¢15 million', '40%', '$90'; one to nine stay words): the voice reads them out right and viewers see them on screen as written; NO sign-off and no closing question (never "Follow GreaterNews" or "News you can trust": the video adds those itself).
+- question: the line the voice says at the END, before the sign-off; it is also shown on the last slide. ONE short question (at most 10 words, so the ending stays short) that makes viewers want to comment, then "Tell us in the comments." Ask what anyone can answer in a few words from their own life, hopes or taste, e.g. "What is your Christmas prayer for the world this year? Tell us in the comments." or "Has your December salary arrived yet? Tell us in the comments.", not something that needs an expert (never "What will it take to bring lasting peace?"). For tragedy: "Share your condolences in the comments."
 - photoQueries: one concrete licensed-photo subject per scene (a named person, place, building, team or thing), Ghana-aware, same order, each different; "" for a scene with nothing safe to show.
 - brollQueries: one generic stock-VIDEO search per scene, SAME ORDER as scenes, for EVERY scene (every slide must show a fitting picture), with a second option after ' | ', naming what the line literally shows in 2-4 plain English words with the main subject FIRST (the footage must contain it), e.g. 'fire engine spraying water | firefighters with hoses', 'laboratory test tubes', 'oil refinery flare', 'football stadium crowd', 'banknotes counting'; never a person's or place's name (stock footage can't show them). It plays on slides with no fitting photo, with no on-screen label, so it must be generic illustration a viewer would never take for the story's own people or place. Never a subject that carries a nationality (a passport, a flag, a uniform, a police car, banknotes, number plates, street signs) unless that country is the story's own, and say which, e.g. 'Ghana cedi banknotes counting': generic stock shows the wrong country (a Russian passport reached a Kenya video on Dec 24). People watch moving pictures far longer than photos, so give a photoQuery only for a specific named person, building or place, and leave it empty for generic scenes so their footage plays.
 - sound: newsroom (steady hard news), uplift (sport, entertainment, good news), calm (somber or tragic), breaking (urgent), documentary (features) or tech (technology, innovation, business)."""
@@ -831,18 +842,22 @@ def scrub(text, reference="", original=""):
 
 
 def ensure_hook(fb, story, card):
-    """The house pattern opens every Facebook post with an emoji + a hook in CAPITALS. If Groq's text lost
-    it, rebuild it from the card headline (with the REPORTS/DEVELOPING label when the story has one)."""
-    lines = (fb or "").strip().splitlines()
-    first = lines[0] if lines else ""
-    letters = [ch for ch in first if ch.isalpha()]
-    if letters and sum(ch.isupper() for ch in letters) / len(letters) >= 0.6:
-        return fb
+    """The house pattern opens every Facebook post with an emoji + a headline sentence of its own, not in
+    capitals, with the REPORTS/DEVELOPING label when the story has one. If Groq's text lost it (it dives
+    straight into a paragraph), the line is built from the card headline."""
+    extra = " ".join([str(card.get("headline") or ""), str(card.get("subline") or ""), *map(str, card.get("narration") or []),
+                      *story["facts"]])
+    fb = normal_first_line((fb or "").strip(), extra)
+    first = fb.splitlines()[0] if fb else ""
     label = f"{story['label']}: " if story["label"] in ("REPORTS", "DEVELOPING") else ""
+    if _lead_emoji(fb) and len(first) <= 130 and (not label or label.strip(": ") in first):
+        return fb
     emoji = _lead_emoji(fb) or {"Sports": "⚽", "Ghana Business": "📊", "Entertainment": "🎬", "World": "🌍",
                                 "Tech": "💻"}.get(story["bucket"], "🇬🇭")
-    hook = f"{emoji} {label}{str(card.get('headline') or story['headline']).upper().rstrip('.')}."
-    body = re.sub(r"^\s*" + re.escape(emoji) + r"\s*", "", (fb or "").strip()) if _lead_emoji(fb) else (fb or "").strip()
+    hook = f"{emoji} {label}{str(card.get('headline') or story['headline']).rstrip('.')}."
+    body = re.sub(r"^\s*" + re.escape(emoji) + r"\s*", "", fb) if _lead_emoji(fb) else fb
+    if label and _lead_emoji(fb) and len(first) <= 130:   # only the label was missing
+        return f"{emoji} {label}{body}"
     return f"{hook}\n\n{body}"
 
 

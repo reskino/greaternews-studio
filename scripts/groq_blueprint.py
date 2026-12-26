@@ -27,7 +27,7 @@ CONTENT = os.path.join(ROOT, "content")
 # The house pattern, written down from Claude's packs (Nov-Dec 2026).
 BLUEPRINT = """GREATERNEWS HOUSE PATTERN (how our senior editor writes - follow it exactly):
 FACEBOOK
-- Line 1: ONE emoji that fits the topic + the hook in CAPITALS (e.g. "⛽ PETROL AND LPG PRICE FLOORS CUT FOR DECEMBER."). A REPORTS/DEVELOPING story starts the hook with that label (e.g. "⚠️ DEVELOPING: ...").
+- Line 1: ONE emoji that fits the topic + the hook as a normal sentence, never in capitals (e.g. "⛽ Petrol and LPG price floors cut for December."). A REPORTS/DEVELOPING story starts the hook with that label, the only words in capitals (e.g. "⚠️ DEVELOPING: At least 10 dead ...").
 - Then 3-5 short paragraphs, one or two sentences each: who did what, where and when first; then the key numbers (old -> new, with units: GH¢12.36 a litre); one sentence that explains any jargon; what happens next ONLY if the facts say it.
 - Credit claims inside the text when outlets differ ("Citi Newsroom reports..."). At most one short quote, in quotation marks, with who said it.
 - Blank line, then the source line: (Source: Outlet / Outlet).
@@ -37,6 +37,47 @@ X: one emoji, one or two sentences with the key fact and numbers, (Source: A/B),
 INSTAGRAM: a hook line with an emoji; 2-3 sentences; (Source: ...); a line of 8-12 hashtags ending #NewsYouCanTrust; then **[IMAGE SUGGESTION]** a concrete licensed image (never a victim, never AI art presented as real).
 WHATSAPP: emoji + *HEADLINE IN BOLD* (WhatsApp asterisks); two short lines of the key facts and numbers (use -> for changes); (Outlet/Outlet); last line: Follow GreaterNews for more 📲
 TONE: plain, exact English for busy readers. No hype words (shocking, massive, huge) on hard news. Light Ghanaian expressions (Chale, Herh!) only for sport and entertainment."""
+
+# Facebook ranks captions with few capitals better (Meta's creator guidance, July 2025), so posts stopped
+# opening with a line of capitals on Dec 25. This also turns the older posts Groq learns from into that style.
+_LABEL = r"(?:UPDATE|DEVELOPING|REPORTS|BREAKING|FACT[ -]CHECK|EXPLAINER)"
+_ALWAYS = {"us", "uk", "un", "eu", "au", "uae", "npp", "ndc", "osp", "gnpc", "bog", "ecg", "imf", "ai", "ceo", "mp", "gdp",
+           "ecowas", "afcon", "fifa", "caf", "nhis", "lpg", "bece", "wassce", "ges", "gra", "gfa", "ghs", "tv", "nato", "opec",
+           "icc", "lgbtq", "sml", "nss"}
+
+
+def sentence_case(line, ref):
+    """`line` in normal case when it is written in capitals: each word as the rest of the post (`ref`)
+    spells it mid-sentence, lower case when the post doesn't use it. Labels (UPDATE:) stay as they are."""
+    letters = [ch for ch in line if ch.isalpha()]
+    if not letters or sum(ch.isupper() for ch in letters) / len(letters) < 0.6:
+        return line
+    forms = {}
+    for sentence in re.split(r"(?<=[.!?:])\s+|\n+", ref):
+        for i, w in enumerate(re.findall(r"[^\W\d_][^\W_]*", sentence)):
+            if i and not (len(w) > 5 and w.isupper()):   # the first word is capitalised whatever it is
+                forms.setdefault(w.lower(), {}).setdefault(w, 0)
+                forms[w.lower()][w] += 1
+
+    def word(m):
+        w = m.group(0)
+        seen = forms.get(w.lower())
+        if seen:
+            return max(seen, key=seen.get)
+        return w if w.lower() in _ALWAYS else w.lower()
+
+    lead = re.match(rf"^[^\w]*(?:{_LABEL}[^:]{{0,12}}:\s*)*", line).group(0)
+    text = re.sub(r"[^\W\d_][^\W_]*", word, line[len(lead):])
+    text = re.sub(r"\bGh(?=[¢₵])", "GH", text, flags=re.I)
+    text = re.sub(r"^(\W*)([^\W\d_])", lambda m: m.group(1) + m.group(2).upper(), text)
+    return lead + re.sub(r"([.!?]\s+)([^\W\d_])", lambda m: m.group(1) + m.group(2).upper(), text)
+
+
+def normal_first_line(post, extra=""):
+    """A Facebook post whose first line isn't in capitals (`extra`: more text that spells the names)."""
+    first, sep, rest = (post or "").partition("\n")
+    return sentence_case(first, rest + "\n" + extra) + sep + rest
+
 
 POST_KEYS = {"A": "facebook", "B": "x", "C": "instagram", "D": "whatsapp"}
 CARD_FIELDS = ["template", "headline", "subline", "highlight", "attribution", "chip", "statValue", "footer", "dim",
@@ -158,6 +199,8 @@ def example_text(ex, video=False):
         written = {"headline": card.get("headline"), **{k: card.get(k) for k in VIDEO_FIELDS}}
     else:
         written = {k: ex[k] for k in ("facebook", "x", "instagram", "whatsapp")}
+        written["facebook"] = normal_first_line(written["facebook"], " ".join(
+            [str(card.get("headline") or ""), str(card.get("subline") or ""), *(card.get("narration") or []), *ex["notes"]]))
         written["card"] = {k: card.get(k) for k in CARD_FIELDS if card.get(k) not in (None, "", [])}
     return ("FACTS (from the research desk):\n" + "\n".join(f"- {n}" for n in ex["notes"]) +
             "\n\nWRITTEN BY OUR SENIOR EDITOR:\n" + json.dumps(written, ensure_ascii=False, indent=1))

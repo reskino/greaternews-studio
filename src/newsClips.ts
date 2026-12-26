@@ -6,6 +6,8 @@
 // the subject, match most of the query's words, and be recent — old footage of a different strike
 // or flood under today's narration would mislead viewers.
 
+import { wikimedia } from './imageSearch';
+
 export type ClipResult = {
   title: string;
   description: string;
@@ -109,10 +111,7 @@ export async function searchCommonsVideos(query: string): Promise<ClipResult[]> 
     action: 'query', format: 'json', origin: '*', generator: 'search', gsrnamespace: '6', gsrlimit: '15',
     gsrsearch: `filetype:video ${query}`, prop: 'videoinfo', viprop: 'url|size|extmetadata|derivatives', viurlwidth: '640',
   });
-  // A stalled request must never hang a render (2026-11-26: one beat's lookup froze the whole run).
-  const response = await fetch(`https://commons.wikimedia.org/w/api.php?${params.toString()}`, { signal: AbortSignal.timeout(15000) });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const data = (await response.json()) as { query?: { pages?: Record<string, VideoPage> } };
+  const data = await wikimedia<{ query?: { pages?: Record<string, VideoPage> } }>(`https://commons.wikimedia.org/w/api.php?${params.toString()}`);
   const pages = Object.values(data.query?.pages ?? {}).sort((a, b) => (a.index ?? 1e9) - (b.index ?? 1e9)); // rank, not page id
   return pages.flatMap((page) => {
     const info = page.videoinfo?.[0];

@@ -25,6 +25,8 @@ import uuid
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from loudness import level
+
 
 def free_port():
     with socket.socket() as sock:
@@ -57,7 +59,7 @@ if hasattr(sys.stdout, "reconfigure"):
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 RECEIVER_PORT = 5198
 APP_PORT = 4179
-TIMEOUT_SECONDS = 2400  # photo fetching, a picture search for every slide (looked at by a model) and 3 videos
+TIMEOUT_SECONDS = 3000  # photo fetching, a picture search for every slide (looked at by a model) and 3 videos
 
 _args = [a for a in sys.argv[1:] if not a.startswith("--")]
 run_date = _args[0] if _args else date.today().isoformat()
@@ -80,6 +82,7 @@ if not os.path.exists(spec_path):
 os.makedirs(out_dir, exist_ok=True)
 done_event = threading.Event()
 results = {"rendered": 0, "failed": 0}
+saved_videos = []   # brought to one loudness once the browser is done
 
 # Article photos are fetched HERE, server-side, not through a public CORS proxy from the page: the
 # proxy (allorigins) timed out often and three cards went out with no photo in a week (Nov 29-Dec 2).
@@ -197,11 +200,21 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/save":
             params = urllib.parse.parse_qs(parsed.query)
             name = os.path.basename(params.get("name", ["file.bin"])[0])
-            length = int(self.headers.get("Content-Length", "0"))
-            data = self.rfile.read(length)
-            with open(os.path.join(out_dir, name), "wb") as handle:
-                handle.write(data)
-            print(f"  saved {name} ({len(data) // 1024} KB)")
+            length = left = int(self.headers.get("Content-Length", "0"))
+            path = os.path.join(out_dir, name)
+            # In pieces, and under another name until it is whole: a 25 MB video asked for in one go was refused when
+            # the PC ran out of memory (Dec 26). The page sends it again after a failure.
+            with open(path + ".part", "wb") as handle:
+                while left:
+                    piece = self.rfile.read(min(left, 1 << 18))
+                    if not piece:
+                        raise ConnectionError(f"{name}: the page stopped sending with {left} bytes to go")
+                    handle.write(piece)
+                    left -= len(piece)
+            os.replace(path + ".part", path)
+            print(f"  saved {name} ({length // 1024} KB)")
+            if name.endswith(".mp4"):
+                saved_videos.append(os.path.join(out_dir, name))
             self.send_response(200)
             self._cors()
             self.end_headers()
@@ -316,5 +329,8 @@ finally:
         shutil.rmtree(profile_dir, ignore_errors=True)
     kill_tree(app)
     server.shutdown()
+
+for video in dict.fromkeys(saved_videos):
+    level(video)
 
 sys.exit(0 if done_event.is_set() and results["failed"] == 0 else 1)

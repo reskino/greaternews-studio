@@ -1,18 +1,18 @@
 """(Re)register the GreaterNews morning/evening runs in Windows Task Scheduler — built to survive
 shutdowns, restarts, sleep and power cuts:
 
-  * daily trigger (06:03 / 17:00), plus a catch-up trigger at logon (and at boot when the task can
+  * daily trigger (05:20 / 15:50), plus a catch-up trigger at logon (and at boot when the task can
     run without anyone logged in);
-  * "run as soon as possible after a missed start" (StartWhenAvailable) — PC off at 06:03, on at 07:40
+  * "run as soon as possible after a missed start" (StartWhenAvailable) — PC off at 05:20, on at 07:40
     -> the morning run starts at ~07:40;
   * wakes the PC from sleep (needs "Allow wake timers" = Enable, set on AC power 2026-11-26);
   * runs on battery, retries a failed run 3x every 15 min, max 4h, never two copies at once.
 news_run.py itself guarantees once-per-slot-per-day, resumes half-finished runs, and skips a slot when
-it's too late (morning after 15:00, evening after 23:00) or too early (evening before 16:30).
+it's too late (morning after 15:00, evening after 23:00) or too early (evening before 15:30).
 
 Also "GreaterNews Stories": every 30 minutes, publish_stories.py posts each Facebook post that has gone
-live (and still exists) as a Page story, at most 4 a day. It doesn't wake the PC; a missed slot is
-simply picked up by the next one.
+live (and still exists) as a Page story while it is fresh, at most 6 a day, and measures the recent
+posts. It doesn't wake the PC; a missed slot is simply picked up by the next one.
 
   python scripts/install_news_schedule.py
 """
@@ -74,12 +74,15 @@ STORIES_CMD, ROOT_DIR = r"C:\GreaterNews\stories-run.cmd", r"C:\GreaterNews"
 
 def stories_xml(s4u):
     """Every 30 minutes, all day. No wake-from-sleep (48 wakes a day for this would be silly), no
-    retries (the next slot is 30 minutes away), 20-minute cap, never two copies at once."""
+    retries (the next slot is 30 minutes away), 20-minute cap, never two copies at once. It does not
+    wait for Windows to say there is a network: that check skipped slots while the internet was fine
+    (Dec 25), and the script copes with being offline by itself. Normal priority: at the usual low one it
+    took 7 minutes to do 10 seconds of work while a video was rendering."""
     start = date.today().isoformat()
     logon_type = "S4U" if s4u else "InteractiveToken"
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>GreaterNews: live Facebook posts also go up as Page stories (max 4 a day).</Description></RegistrationInfo>
+  <RegistrationInfo><Description>GreaterNews: fresh Facebook posts also go up as Page stories (max 6 a day), and views are measured.</Description></RegistrationInfo>
   <Triggers>
     <CalendarTrigger><StartBoundary>{start}T00:05:00</StartBoundary><Enabled>true</Enabled>
       <Repetition><Interval>PT30M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
@@ -93,7 +96,7 @@ def stories_xml(s4u):
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
@@ -101,7 +104,7 @@ def stories_xml(s4u):
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT20M</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>6</Priority>
   </Settings>
   <Actions Context="Author"><Exec><Command>{STORIES_CMD}</Command><WorkingDirectory>{ROOT_DIR}</WorkingDirectory></Exec></Actions>
 </Task>

@@ -49,6 +49,25 @@ def send_telegram(title, body, conf):
     return r.ok or f"telegram {r.status_code}: {r.text[:120]}"
 
 
+def send_telegram_video(title, body, path, conf):
+    """A video (at most 50 MB, Telegram's limit for bots) with the text as its caption (at most 1,024
+    characters; a longer text follows as its own message)."""
+    token, chat = (conf or {}).get("bot_token"), (conf or {}).get("chat_id")
+    if not token or not chat or os.path.getsize(path) > 50_000_000:
+        return None
+    caption = f"<b>{html.escape(title)}</b>\n\n{html.escape(body)}"
+    fits = len(f"{title}\n\n{body}") <= 1000
+    with open(path, "rb") as handle:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendVideo", timeout=300, files={"video": handle},
+                          data={"chat_id": chat, "parse_mode": "HTML", "supports_streaming": "true",
+                                "caption": caption if fits else f"<b>{html.escape(title)}</b>"})
+    if not r.ok:
+        return f"telegram video {r.status_code}: {r.text[:120]}"
+    if not fits:
+        send_telegram("Text for the video above", body, conf)
+    return True
+
+
 def send_email(title, body, conf):
     need = ("smtp_host", "user", "password", "to")
     if not conf or not all(conf.get(k) for k in need):

@@ -15,10 +15,13 @@ Output: content/deep-dive/<slug>_9x16.mp4  (human review before publishing).
 """
 
 import base64
+import functools
 import glob
 import html
+import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -26,18 +29,22 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote, urlparse
 import unicodedata
+from datetime import date
 
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from speakable import heard_coverage, speakable, word_starts  # noqa: E402  numbers spelled out for the voice + spoken-words check
+from loudness import level  # noqa: E402
 from kokoro_tts import DEFAULT_VOICE as KOKORO_VOICE, kokoro_wav  # noqa: E402  the PC's own offline voice (backup)
 
 SECRETS = json.load(open(os.path.join(ROOT, "secrets.json"), encoding="utf-8"))
 OUT_DIR = os.path.join(ROOT, "content", "deep-dive")
+TTS_CACHE = os.path.join(ROOT, "content", ".cache", "tts")   # shared with resolver.py
 LOGO = os.path.join(ROOT, "public", "logo.png")
 POPPINS_BOLD = "C:/Windows/Fonts/Poppins-Bold.ttf"
 UA = {"User-Agent": "Mozilla/5.0 (GreaterNews DeepDive)"}
@@ -54,11 +61,16 @@ W, H = 1080, 1920
 # the bottom ~30% under the page name, post caption and buttons. Keep brand marks and captions out.
 SAFE_TOP = 0.145
 CAPTION_MARGIN = 600   # caption baseline, px up from the bottom edge (was 520)
+CAPTION_EM = 78        # letter size of the highlight captions, px
+CAPTION_GAP = 0.36     # space between their words, in letter sizes: the font's own space ran capitals together
+CAPTION_LEAST = 0.45   # seconds each caption stays at least; shorter ones only flashed by
+CAPTION_Y = 1280       # the middle of their panel: it ends at 70% of the height, above Facebook's own text
+POPPINS_LINE = 1.762   # Poppins Bold's line height per em (its OS/2 table): what an ASS font size measures
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-HI_BOX = "57C4F3"  # brand gold (#F3C457) as ASS &HBBGGRR for the highlight box
+GOLD = "57C4F3"  # brand gold (#F3C457) as ASS &HBBGGRR, for the word being said
 
 
 def ass_header(fontsize, margin_v=470):
@@ -100,7 +112,7 @@ def eleven_timestamps(text, mp3_path):
 def groq_tts(text, path, voice_name=None):
     c = SECRETS["groq"]
     keys = [k for k in (c.get("api_keys") or [c.get("api_key")]) if k]
-    voice = voice_name or c.get("tts_voice", "austin")
+    voice = voice_name or c.get("tts_voice", "hannah")
     last_err = None
     for ki, key in enumerate(keys):
         for attempt in range(3):
@@ -133,6 +145,11 @@ def groq_tts_checked(text, path, voice_name=None):
     re-voiced up to twice when words are missing; the best take is kept."""
     spoken = speakable(text)
     keys = [k for k in (SECRETS["groq"].get("api_keys") or [SECRETS["groq"].get("api_key")]) if k]
+    voice = voice_name or SECRETS["groq"].get("tts_voice", "hannah")
+    kept = os.path.join(TTS_CACHE, "d" + hashlib.sha1(f"{voice}|{spoken}".encode("utf-8")).hexdigest()[:19] + ".wav")
+    if os.path.exists(kept) and os.path.getsize(kept) > 1000:   # a rebuild: same words, same voice
+        shutil.copy(kept, path)
+        return
     best, best_cov = None, -1.0
     for attempt in range(3):
         groq_tts(spoken, path, voice_name)
@@ -144,6 +161,8 @@ def groq_tts_checked(text, path, voice_name=None):
             break
         print(f"    (voice check: only {cov:.0%} of the words heard - re-voicing {attempt + 1}/2)")
     open(path, "wb").write(best)
+    os.makedirs(TTS_CACHE, exist_ok=True)
+    shutil.copy(path, kept)   # resolver.py clears lines older than three days from this folder
 
 
 def windows_tts(text, path):
@@ -192,6 +211,18 @@ def approx_words(text, total):
     return out
 
 
+def trim_silence(path):
+    """Cut the dead air a voice leaves around its words (up to 0.6 s on each side): with the pause between chapters it
+    came to more than a second of nothing, seven times in one video. The file stays as it is when this fails."""
+    cut = "silenceremove=start_periods=1:start_silence={}:start_threshold=-42dB"
+    out = path + ".trim.wav"
+    done = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-af",
+                           f"{cut.format(0.06)},areverse,{cut.format(0.12)},areverse", "-c:a", "pcm_s16le", out],
+                          stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    if done.returncode == 0 and duration(out) > duration(path) * 0.6:
+        os.replace(out, path)
+
+
 def voice_one(engine, text, path, groq_voice=None):
     """One chapter in one engine -> the audio at `path` and each word's timing. Raises when it can't."""
     if engine == "elevenlabs":   # word-accurate timings straight from ElevenLabs
@@ -205,6 +236,7 @@ def voice_one(engine, text, path, groq_voice=None):
     else:                        # last resort: the built-in Windows voice
         windows_tts(text, path)
         return approx_words(text, duration(path))
+    trim_silence(path)
     return heard_words(text, path) or approx_words(text, duration(path))
 
 
@@ -285,6 +317,7 @@ for _w in _SCALES:
     _ORD_TO_CARD[_w + "th"] = _w                           # hundredth, thousandth...
 _NUMBER_WORDS = set(_UNITS) | set(_TENS) | set(_SCALES) | set(_ORD_TO_CARD)
 _MONTHS = set("january february march april may june july august september october november december".split())
+_CURRENCY = {"dollars": "$", "cedis": "GH¢", "euros": "€"}
 _YEAR_CONTEXT = _MONTHS | {"in", "since", "until", "by", "of", "from", "to", "season", "year"}
 
 
@@ -400,6 +433,8 @@ def digitize_words(words):
             nxt = _split_punct(words[k + 1][0]) if k + 1 < len(words) else ("", "", "")
             if not tail and nxt[1].lower() == "percent":   # "forty percent" -> 40%
                 shown, end_k, tail = shown + "%", k + 1, nxt[2]
+            elif not tail and nxt[1].lower() in _CURRENCY:  # "six point three seven billion dollars" -> $6.37 billion
+                shown, end_k, tail = _CURRENCY[nxt[1].lower()] + shown, k + 1, nxt[2]
             out.append((parts[i][0] + shown + tail, words[i][1], words[end_k][2]))
             i = end_k + 1
             break
@@ -413,39 +448,206 @@ def ass_time(t):
     return f"{int(t // 3600)}:{int((t % 3600) // 60):02d}:{t % 60:05.2f}"
 
 
-def _end_time(ws, we, nxt):
-    start = ws or 0
-    end = nxt if nxt is not None else (we or start) + 0.4
-    return start, (end if end > start else start + 0.2)
+def spaced(starts, least):
+    """Start times moved just enough for each caption to stay `least` seconds: half of what it lacks comes from
+    the one before when that has time to spare, the rest from the one after. A caption goes when the next one
+    comes, so two are never on screen together, whatever the speech-to-text says."""
+    out = []
+    for t in starts:
+        out.append(max(out[-1] if out else 0.0, t or 0.0))
+    for i in range(len(out) - 1):
+        lack = least - (out[i + 1] - out[i])
+        if lack > 0:
+            spare = out[i] - (out[i - 1] + least if i else 0.0)
+            out[i] -= max(0.0, min(lack / 2, spare))
+            out[i + 1] = out[i] + least
+    return out
 
 
 def _word_lines(words):
-    out = []
-    for i, (text, ws, we) in enumerate(words):
-        nxt = words[i + 1][1] if i + 1 < len(words) else None
-        start, end = _end_time(ws, we, nxt)
+    out, starts = [], spaced([w[1] for w in words], 0.12)
+    for i, (text, _ws, we) in enumerate(words):
+        end = starts[i + 1] if i + 1 < len(words) else max(we or 0.0, starts[i]) + 0.4
         text = text.replace("{", "(").replace("}", ")")
-        out.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Cap,,0,0,0,,{{\\fad(40,0)}}{text}")
+        out.append(f"Dialogue: 0,{ass_time(starts[i])},{ass_time(end)},Cap,,0,0,0,,{{\\fad(40,0)}}{text}")
     return out
 
 
-def _highlight_lines(words, per=3):
-    # Show a short phrase; box the currently-spoken word (like the reference caption).
-    out = []
-    for c in range(0, len(words), per):
-        chunk = words[c:c + per]
-        texts = [w[0].replace("{", "(").replace("}", ")").upper() for w in chunk]
-        for j, (text, ws, we) in enumerate(chunk):
-            nxt = chunk[j + 1][1] if j + 1 < len(chunk) else (words[c + per][1] if c + per < len(words) else None)
-            start, end = _end_time(ws, we, nxt)
-            parts = [(f"{{\\1c&H141414&\\3c&H{HI_BOX}&\\bord22}}{tx}{{\\r}}" if k == j else tx) for k, tx in enumerate(texts)]
-            out.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Cap,,0,0,0,,{' '.join(parts)}")
-    return out
+# Words a caption shouldn't end on ("THE BANK OF"): they lean on the next one. The same list and rules as
+# the news Reels' captions (subtitleChunks in src/videoScenes.ts).
+LEANING = set("""a an the of to in on at for and or but nor with from by as into onto over under about after before
+than like his her its their our your my this that these those is was are were be been has have had will would can
+could not no very more most mr mrs dr when while where if because who which""".split())
+
+
+_SIZE = r"(?:^|\s)(?:hundred|thousand|million|billion|trillion)"
+
+
+def _belongs(word, after):
+    """An amount stays in one caption: a number belongs with the word after it, and so does its "million".
+    A year stands alone."""
+    return bool(re.search(_SIZE + r"[.!?;:,]?$", after, re.I) or re.search(_SIZE + "$", word, re.I)
+                or (re.search(r"\d$", word) and not re.fullmatch(r"(19|20)\d\d", word)))
+
+
+def caption_groups(words, most=3, chars=18, comma=1):
+    """Positions of the words shown together: up to `most` that read as a phrase, one more to finish an amount.
+    A pause ends a group; a comma only once the group has `comma` words."""
+    groups, now = [], []
+    for i, word in enumerate(words):
+        length = sum(len(words[k][0]) + 1 for k in now) + len(word[0])
+        # A phrase may run a little over rather than leave its last word alone on the screen ("THE GULF / WAR,").
+        last_word = re.search(r"[.!?;:,]$", word[0]) and length <= chars + (10 if comma > 1 else 4)
+        amount = i and _belongs(words[i - 1][0], word[0]) and len(now) <= most and length <= chars + 4
+        if now and not last_word and not amount and (len(now) >= most or length > chars):
+            carry = []
+            while len(now) > 1 and _belongs(words[now[-1]][0], words[i - len(carry)][0]):   # the whole amount
+                carry.insert(0, now.pop())
+            leaning = not carry
+            if carry and _belongs(words[now[-1]][0], words[i - len(carry)][0]):   # longer than a caption: it has to break
+                now, carry = now + carry, []
+            while leaning and len(now) > 1 and len(carry) < 2 and re.sub(r"[^a-z]", "", words[now[-1]][0].lower()) in LEANING:
+                carry.insert(0, now.pop())
+            groups.append(now)
+            now = carry
+        now.append(i)
+        if re.search(r"[.!?;:]$", word[0]) or (word[0].endswith(",") and len(now) >= comma):
+            groups.append(now)
+            now = []
+    return groups + [now] if now else groups
+
+
+def _panel(x0, y0, x1, y1, r):
+    """A rounded rectangle as an ASS drawing."""
+    k = round(r * 0.45)
+    return (f"m {x0 + r} {y0} l {x1 - r} {y0} b {x1 - k} {y0} {x1} {y0 + k} {x1} {y0 + r} "
+            f"l {x1} {y1 - r} b {x1} {y1 - k} {x1 - k} {y1} {x1 - r} {y1} "
+            f"l {x0 + r} {y1} b {x0 + k} {y1} {x0} {y1 - k} {x0} {y1 - r} "
+            f"l {x0} {y0 + r} b {x0} {y0 + k} {x0 + k} {y0} {x0 + r} {y0}")
+
+
+# The captions take turns, so videos don't all look the same (owner, Dec 26): the dark panel and the gold box
+# share them, the whole phrase comes now and then. The news Reels have the same three (drawSubtitle).
+CAPTION_LOOKS = ("panel", "pill", "phrase")
+CAPTION_TURNS = ("panel", "pill", "panel", "pill", "phrase")
+
+
+def caption_look(spec, day=None):
+    """The design named in the spec ("captions": panel, pill or phrase), else the one whose turn it is: one
+    step for each Deep Dive day (Monday, Wednesday, Friday), so a rebuild on the same day keeps its look."""
+    if spec.get("captions") in CAPTION_LOOKS:
+        return spec["captions"]
+    week, weekday = divmod((day or date.today()).toordinal() - 1, 7)
+    return CAPTION_TURNS[(week * 3 + min(weekday // 2, 2)) % len(CAPTION_TURNS)]
+
+
+def _caption_events(words, groups):
+    """(start, end, texts, [(said, over)]) for each group: when it is on screen, and when each word is said, in ms
+    from the group's start (over: None for the last word, which stays lit until the next group)."""
+    starts = spaced([ws for _text, ws, _we in words], 0.0)
+    shown = spaced([starts[group[0]] for group in groups], CAPTION_LEAST)
+    for g, group in enumerate(groups):
+        start = shown[g]
+        end = shown[g + 1] if g + 1 < len(groups) else max(words[group[-1]][2] or 0.0, start) + 0.4
+        said = [0] + [max(0, round((starts[k] - start) * 1000)) for k in group[1:]]
+        yield (start, end, [words[k][0].replace("{", "(").replace("}", ")") for k in group],
+               list(zip(said, said[1:] + [None])))
+
+
+def _fit(texts, em, gap, room, smallest=44):
+    """(letter size, word widths, gap) for a row of words: `em`, or smaller when they don't fit in `room` px."""
+    while True:
+        letters = font(em)
+        space = em * gap
+        widths = [letters.getlength(t) for t in texts]
+        if sum(widths) + space * (len(texts) - 1) <= room or em <= smallest:
+            return em, widths, space
+        em -= 2
+
+
+def _line(layer, start, end, tags, text):
+    return f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Cap,,0,0,0,,{{{tags}}}{text}"
+
+
+def _word_tags(x, y, em):
+    return f"\\an4\\pos({x:.0f},{y + em * 0.04:.0f})\\fs{em * POPPINS_LINE:.0f}\\shad0"
+
+
+def _turns(said, over, before, during, after):
+    """Tags that switch a word's look when it is said, and back."""
+    tags = during if said <= 0 else f"{before}\\t({said},{said + 1},{during})"
+    return tags + (f"\\t({over},{over + 1},{after})" if over is not None else "")
+
+
+def _panel_lines(words):
+    """White capitals on a dark rounded panel, the word being said in gold: the look of the page's best Reel,
+    larger because nothing else is written on the picture."""
+    white, gold = "\\1c&HFFFFFF&", f"\\1c&H{GOLD}&"
+    for start, end, texts, times in _caption_events(words, caption_groups(words)):
+        texts = [t.upper() for t in texts]
+        em, widths, space = _fit(texts, CAPTION_EM, CAPTION_GAP, W - 150)
+        total = sum(widths) + space * (len(texts) - 1)
+        x, pad, half = (W - total) / 2, em * 0.5, em * 0.78
+        yield _line(0, start, end, "\\an7\\pos(0,0)\\bord0\\shad0\\1c&H000000&\\1a&H57&\\p1",
+                    _panel(round(x - pad), round(CAPTION_Y - half), round(x + total + pad), round(CAPTION_Y + half),
+                           round(em * 0.42)))
+        for text, width, (said, over) in zip(texts, widths, times):
+            yield _line(1, start, end, _word_tags(x, CAPTION_Y, em) + "\\bord0" + _turns(said, over, white, gold, white), text)
+            x += width + space
+
+
+def _pill_lines(words):
+    """White capitals with a dark edge (they vanished on bright photos without one), the word being said in black
+    on a gold box."""
+    white, ink = "\\1c&HFFFFFF&\\bord7", "\\1c&H141414&\\bord0"
+    for start, end, texts, times in _caption_events(words, caption_groups(words)):
+        texts = [t.upper() for t in texts]
+        em, widths, space = _fit(texts, CAPTION_EM + 4, 0.42, W - 150)   # wide gaps: the box needs room
+        x = (W - sum(widths) - space * (len(texts) - 1)) / 2
+        for text, width, (said, over) in zip(texts, widths, times):
+            box = _panel(round(x - em * 0.2), round(CAPTION_Y - em * 0.66), round(x + width + em * 0.2),
+                         round(CAPTION_Y + em * 0.66), round(em * 0.26))
+            yield _line(1, start + said / 1000, end if over is None else start + over / 1000,
+                        f"\\an7\\pos(0,0)\\bord0\\shad0\\1c&H{GOLD}&\\p1", box)
+            yield _line(2, start, end, _word_tags(x, CAPTION_Y, em) + "\\3c&H121212&\\blur1"
+                        + _turns(said, over, white, ink, white), text)
+            x += width + space
+
+
+def _phrase_lines(words):
+    """A whole phrase on two lines: words already said white, the one being said gold, the rest grey until their
+    turn, over a soft dark cloud that leaves the picture visible."""
+    grey, gold, white = "\\1c&HA9A9A9&", f"\\1c&H{GOLD}&", "\\1c&HFFFFFF&"
+    for start, end, texts, times in _caption_events(words, caption_groups(words, most=7, chars=36, comma=4)):
+        em = 72
+        while True:
+            letters = font(em)
+            space, widths = letters.getlength(" "), [letters.getlength(t) for t in texts]
+            row = lambda a, b: sum(widths[a:b]) + space * max(0, b - a - 1)  # noqa: E731
+            n = len(texts)
+            cut = n if row(0, n) <= (W - 150) * 0.75 else min(range(1, n), key=lambda i: max(row(0, i), row(i, n)))
+            if max(row(0, cut), row(cut, n)) <= W - 150 or em <= 44:
+                break
+            em -= 2
+        rows = [(0, cut), (cut, n)] if cut < n else [(0, n)]
+        step, wide = em * 1.3, max(row(a, b) for a, b in rows)
+        half = step * len(rows) / 2 + em * 0.15
+        yield _line(0, start, end, "\\an7\\pos(0,0)\\bord0\\shad0\\1c&H000000&\\1a&H60&\\blur34\\p1",
+                    _panel(round((W - wide) / 2 - em * 0.5), round(CAPTION_Y - half), round((W + wide) / 2 + em * 0.5),
+                           round(CAPTION_Y + half), round(em * 0.5)))
+        for r, (a, b) in enumerate(rows):
+            x, y = (W - row(a, b)) / 2, CAPTION_Y + (r - (len(rows) - 1) / 2) * step
+            for k in range(a, b):
+                yield _line(1, start, end, _word_tags(x, y, em) + "\\3c&H121212&\\bord5\\blur1"
+                            + _turns(*times[k], grey, gold, white), texts[k])
+                x += widths[k] + space
 
 
 def write_ass(words, path, style="word"):
-    if style == "highlight":
-        header, lines = ass_header(84, margin_v=CAPTION_MARGIN), _highlight_lines(words)
+    """`style`: one word at a time ("word"), or one of CAPTION_LOOKS."""
+    draw = {"panel": _panel_lines, "pill": _pill_lines, "phrase": _phrase_lines}.get(style)
+    if draw:
+        header, lines = ass_header(84, margin_v=CAPTION_MARGIN), draw(words)
     else:
         header, lines = ass_header(116, margin_v=CAPTION_MARGIN), _word_lines(words)
     open(path, "w", encoding="utf-8").write(header + "\n".join(lines) + "\n")
@@ -462,10 +664,14 @@ def duration(path):
 
 
 def brand_header(path):
-    """Transparent overlay: a single centered lockup — GN badge beside the GREATERNEWS wordmark,
-    with a soft shadow so it stays legible over light images."""
+    """Transparent overlay: a single centered lockup — GN badge beside the GREATERNEWS wordmark, on a soft
+    dark fade at the top of the frame (the white letters vanished on bright pictures)."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
+    full, end = int(H * 0.17), int(H * 0.29)
+    for y in range(end):
+        t = max(0.0, (y - full) / (end - full))
+        d.line([(0, y), (W, y)], fill=(0, 0, 0, round(105 * (1 - t * t * (3 - 2 * t)))))
 
     text = "G R E A T E R N E W S"
     fs = int(W * 0.033)
@@ -499,52 +705,145 @@ def brand_header(path):
 
 
 def _download_img(url, path):
-    data = requests.get(url, timeout=60, headers=UA).content
-    im = Image.open(io.BytesIO(data)).convert("RGB")
+    # Wikimedia answers 403 to a download that doesn't say who is asking. Until Dec 26 that threw away nearly
+    # every free photo without a word, and the chapter went on to a picture from Google.
+    wiki = (urlparse(url).hostname or "").endswith("wikimedia.org")
+    r = requests.get(url, timeout=60, headers=WIKI_UA if wiki else UA)
+    r.raise_for_status()
+    im = Image.open(io.BytesIO(r.content)).convert("RGB")
     if min(im.size) < 400:
         raise ValueError("too small")
     im.save(path, "JPEG", quality=90)
     return True
 
 
-# Each source returns [(image_url, title_or_alt_text)] in best-match-first order.
-def serper_images(q):
-    key = (SECRETS.get("serper") or {}).get("api_key")
-    if not key:
-        return []
-    r = requests.post("https://google.serper.dev/images", headers={"X-API-KEY": key, "Content-Type": "application/json"},
-                      json={"q": q, "num": 10, "gl": "gh"}, timeout=30)
-    return [(i["imageUrl"], i.get("title") or "") for i in r.json().get("images", []) if i.get("imageUrl")]
+# Each source returns [{"url", "title", "by", "license"}] in best-match-first order. "by" and "license" feed
+# the post's photo credits (empty: none needed, or unknown for a Google result).
+def _hit(url, title, by="", license=""):
+    return {"url": url, "title": title or "", "by": by, "license": license}
 
 
-def commons_images(q):
-    r = requests.get("https://commons.wikimedia.org/w/api.php", headers=WIKI_UA, timeout=30, params={
-        "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6,
-        "gsrsearch": f"filetype:bitmap {q}", "gsrlimit": 8, "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 1400})
-    pages = (r.json().get("query", {}).get("pages", {}) or {}).values()
+def _wiki_get(url, params, tries=3):
+    """A Wikimedia API answer. Their search is sometimes "too busy" for a few seconds; that used to look the
+    same as "no such picture", so the chapter silently went on to a Google image."""
+    for attempt in range(tries):
+        r = requests.get(url, headers=WIKI_UA, timeout=30, params={"action": "query", "format": "json", **params})
+        data = r.json() if r.status_code == 200 else {}
+        code = (data.get("error") or {}).get("code") or ("" if r.status_code == 200 else f"HTTP {r.status_code}")
+        if not code:
+            return data
+        if attempt + 1 < tries:
+            time.sleep(4 * (attempt + 1))
+    print(f"    (Wikimedia didn't answer: {code})")
+    return {}
+
+
+def name_phrases(q):
+    """The names in a query, longest first ('Donald Trump speaking at a rally' -> ['Donald Trump'])."""
+    found = re.findall(r"[A-Z][\w'.-]*(?:\s+(?:(?:of|the|for|and|de|al)\s+)*[A-Z][\w'.-]*)*", q)
+    return sorted({f for f in found if " " in f or re.fullmatch(r"[A-Z]{3,}", f)}, key=len, reverse=True)
+
+
+@functools.lru_cache(maxsize=256)
+def wiki_subjects(q):
+    """The people, places and bodies a query names, by their Wikipedia article: ((title, lead photo's file or ""), ...).
+    A name with more words after it is shortened until an article fits ("Jensen Huang Nvidia CEO" -> Jensen Huang)."""
+    out = []
+    for name in name_phrases(q)[:2]:
+        words = name.split()
+        titles = [" ".join(words[:n]) for n in range(len(words), 1, -1) if words[n - 1].lower() not in _NAME_STOP] or [name]
+        data = _wiki_get("https://en.wikipedia.org/w/api.php", {
+            "titles": "|".join(titles), "redirects": 1, "prop": "pageimages", "piprop": "name", "pilicense": "free"}).get("query") or {}
+        moved = {m["from"]: m["to"] for step in ("normalized", "redirects") for m in data.get(step) or []}
+        pages = {page.get("title"): page for page in (data.get("pages") or {}).values() if "missing" not in page}
+        for title in titles:
+            title = moved.get(title, title)
+            title = moved.get(title, title)
+            if title in pages:   # the fullest name with an article; a shorter one may be something else
+                out.append((title, pages[title].get("pageimage") or ""))
+                break
+    return tuple(dict.fromkeys(out))
+
+
+def wikipedia_image(q):
+    """The lead photo of the Wikipedia article about the query's subject: an editor chose it, so it is the
+    right person or place. Only files that are on Commons (free licence), never fair-use ones."""
+    return [{**h, "title": title} for title, photo in wiki_subjects(q) if photo
+            for h in _commons_files({"titles": "File:" + photo})]
+
+
+def _commons_files(params):
+    pages = ((_wiki_get(COMMONS_API, {**params, "prop": "imageinfo", "iiprop": "url|extmetadata", "iiurlwidth": 1920})
+              .get("query") or {}).get("pages") or {}).values()
     out = []
     # `pages` is keyed by page id, NOT search rank — sort by `index` or the oldest file wins
     # (that ordering put Yul Edochie's photo on a Pete Edochie card, 2026-11-25).
-    for p in sorted(pages, key=lambda p: p.get("index", 10**6)):
-        ii = (p.get("imageinfo") or [{}])[0]
-        u = ii.get("thumburl") or ii.get("url")
-        if u and not u.lower().endswith(".svg"):
-            out.append((u, p.get("title") or ""))
+    for page in sorted(pages, key=lambda x: x.get("index", 10**6)):
+        info = (page.get("imageinfo") or [{}])[0]
+        url = info.get("thumburl") or info.get("url")
+        meta = info.get("extmetadata") or {}
+        if url and not url.lower().endswith((".svg", ".svg.png", ".pdf", ".tif", ".tiff")):
+            out.append(_hit(url, page.get("title"), _clip_by(meta), (meta.get("LicenseShortName") or {}).get("value") or ""))
     return out
 
 
+def commons_images(q):
+    return _commons_files({"generator": "search", "gsrnamespace": 6, "gsrsearch": f"filetype:bitmap {q}", "gsrlimit": 8})
+
+
 def openverse_images(q):
-    r = requests.get("https://api.openverse.org/v1/images/", headers=UA, timeout=30, params={"q": q, "page_size": 8})
-    return [(i["url"], i.get("title") or "") for i in r.json().get("results", []) if i.get("url")]
+    r = requests.get("https://api.openverse.org/v1/images/", headers=UA, timeout=30,
+                     params={"q": q, "page_size": 8, "license_type": "commercial,modification"})
+    if r.status_code == 429:
+        print("    (Openverse: today's free searches are used up)")
+        return []
+    return [_hit(i["url"], i.get("title"), i.get("creator") or "",
+                 f"CC {str(i.get('license') or '').upper()} {i.get('license_version') or ''}".strip()
+                 if i.get("license") not in ("cc0", "pdm") else "public domain")
+            for i in r.json().get("results", []) if i.get("url")]
 
 
 def pexels_photo(q):
     r = requests.get("https://api.pexels.com/v1/search", headers={"Authorization": SECRETS["pexels"]["api_key"]},
                      params={"query": q, "per_page": 8, "orientation": "portrait"}, timeout=30)
-    return [((p["src"].get("large2x") or p["src"].get("original")), p.get("alt") or "")
+    # large2x stops at 1300 px of height; a full-screen photo needs 1920.
+    return [_hit(p["src"]["original"] + "?auto=compress&cs=tinysrgb&h=1920&w=1920" if p["src"].get("original")
+                 else p["src"].get("large2x"), p.get("alt"))
             for p in r.json().get("photos", []) if p.get("src")]
 
 
+# The owner's rule for photos (master prompt, "Photo sourcing"): official handouts, our own, or licensed ones.
+# Until Dec 26 any website's picture could come in through Google, and a cover and a chapter showed two other
+# publishers' photos.
+OFFICIAL_SITE = re.compile(r"(^|\.)(gov|mil|parliament)(\.[a-z]{2})?$|\.(go|gob|gouv|gc)\.[a-z]{2}$|(^|\.)(europa\.eu|dvidshub\.net)$")
+
+
+def official_site(url):
+    """The website's name when it is a government's, parliament's, central bank's or military's, else ''."""
+    host = re.sub(r"^www\.", "", (urlparse(url or "").hostname or "").lower())
+    return host if OFFICIAL_SITE.search(host) else ""
+
+
+def official_images(q):
+    """Photos that official websites publish (a ministry, parliament, the Bank of Ghana, a navy), found with Google."""
+    key = (SECRETS.get("serper") or {}).get("api_key")
+    if not key:
+        return []
+    sites = "(site:gov.gh OR site:parliament.gh OR site:gov OR site:mil OR site:gov.uk OR site:europa.eu)"
+    r = requests.post("https://google.serper.dev/images", headers={"X-API-KEY": key, "Content-Type": "application/json"},
+                      json={"q": f"{q} {sites}", "num": 10, "gl": "gh"}, timeout=30)
+    names = own_names(name_words(q))
+    hits = []
+    for i in r.json().get("images", []):
+        site = official_site(i.get("imageUrl")) or official_site(i.get("link"))
+        if i.get("imageUrl") and site:
+            hits.append({**_hit(i["imageUrl"], i.get("title"), site, "official photo"), "page": i.get("link") or ""})
+    hits = [h for h in hits if says(f"{h['title']} {h['page']} {h['url']}", names)]
+    return sorted(hits, key=lambda h: not says(h["url"], names))   # files named after the subject first
+
+
+NOT_A_PHOTO = re.compile(r"\b(maps?|karte|osm|locator|charts?|graphs?|diagram|infographic|logos?|seal|emblem|coat of arms|"
+                         r"wordmark|transits)\b", re.I)
 LOOKALIKE = re.compile(r"\b(look-?alikes?|impersonat\w*|cosplay\w*|wax figure|parody)\b", re.I)
 _NAME_STOP = {"the", "a", "an", "of", "in", "on", "at", "for", "and", "or", "to", "with", "by", "from", "as"}
 
@@ -565,24 +864,47 @@ def name_words(q):
     return specific or words
 
 
+def phrase_words(name):
+    """Every word of one name ("Supreme Court of Ghana" -> supreme, court, ghana): on its own, all of them count."""
+    return [w for w in _norm(re.sub(r"\([^)]*\)", "", name)).split() if len(w) > 1 and w not in _NAME_STOP]
+
+
 def names_match(text, names):
     """Every named word appears (as a word start, so 'Ghana' matches 'Ghanaian') in the title/alt text."""
     t = _norm(text)
     return all(f" {n}" in t for n in names)
 
 
+_COMMON_NAME = set("""bank ministry minister president prime court supreme high office university hospital government national
+parliament house authority commission council company service police army forces navy north south east west central
+region district city state states united republic international world centre center building headquarters accra""".split())
+
+
+def own_names(names):
+    """The words that are the subject's own ('johnson', 'asiama'), not a title or a kind of place ('bank')."""
+    return [n for n in names if n not in _COMMON_NAME]
+
+
+def says(text, names):
+    """The text (a page title, address or file name) carries these names: all of one or two, two thirds of
+    more. Google also returns other people's pictures from pages that merely mention a name (a stranger
+    was shown over "Trump began talks", Dec 23)."""
+    t = " " + _norm(re.sub(r"[_\-+/.,%]+", " ", unquote(text)))
+    return sum(f" {n}" in t for n in names) >= (len(names) if len(names) <= 2 else -(-2 * len(names) // 3))
+
+
 def still_ok(source, url, title, names):
     if any(b in url.lower() for b in STOCK_BLOCK):
         return False
     # News-agency and big-outlet photos are copyrighted (a Reuters-logo frame and a Reuters-style
-    # infographic reached a Dec 2026 Deep Dive): never take them from a Google image result.
-    if source is serper_images and (any(b in url.lower() for b in AGENCY_BLOCK) or AGENCY_TITLE.search(title or "")):
+    # infographic reached a Dec 2026 Deep Dive), also when an official website shows one.
+    if source is official_images and (any(b in url.lower() for b in AGENCY_BLOCK) or AGENCY_TITLE.search(title or "")):
         return False
     if LOOKALIKE.search(title or ""):
         return False
-    # Google ranks by relevance, so trust its order; the fallbacks (Commons/Openverse/stock) must
+    # Google's results are checked in official_images(); the others (Commons/Openverse/stock) must
     # visibly be OF the named subject — never a relative, namesake, or a stock stranger.
-    if source is not serper_images and names and not names_match(title or "", names):
+    if source is not official_images and names and not names_match(title or "", names):
         return False
     return True
 
@@ -603,24 +925,81 @@ AGENCY_BLOCK = (
 AGENCY_TITLE = re.compile(r"\b(reuters|ap photo|associated press|afp|getty images|epa|bloomberg|infographic)\b", re.I)
 
 
-def find_still(q, path):
-    # Google relevance first, then licensed sources; skip watermarked / unlicensed stock previews,
-    # lookalikes, and fallback results that don't name who/what the query asks for.
-    names = name_words(q)
-    for src in (serper_images, commons_images, openverse_images, pexels_photo):
+def _frames_at(path, times):
+    """JPEG frames of a clip at these seconds, for a look."""
+    out = []
+    for t in times:
+        data = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", path, "-frames:v", "1", "-vf",
+                               "scale=512:-2", "-f", "image2", "-c:v", "mjpeg", "-"], capture_output=True, timeout=60,
+                              stdin=subprocess.DEVNULL, creationflags=NO_WINDOW).stdout
+        if len(data) > 2000:
+            out.append(data)
+    return out
+
+
+def looks_right(path, q, line, story, times=None):
+    """A vision model looks at a picture before a chapter uses it, as the news videos do. (Dec 23-25: a
+    stranger over "Trump began talks", Alcatraz in a story about fuel, another outlet's map: the editor saw
+    them only in the finished video, and it went out.) True when no model answers."""
+    import resolver   # it imports this module, so only here
+    try:
+        if times is None:
+            with Image.open(path) as im:
+                frames = [resolver._jpeg(im)]
+        else:
+            frames = _frames_at(path, times)
+        if not frames:
+            return True
+        ok, why = resolver.stock_looks_right(frames, q, line, story, named=bool(name_phrases(q)))
+    except Exception as e:
+        print(f"    (picture not checked: {str(e)[:80]})")
+        return True
+    if not ok:
+        print(f"    refused for '{q}': {why[:110]}")
+    return ok
+
+
+def find_still(q, path, line="", story="", used=None, looks=6):
+    """A photo of the query's subject, saved to `path`. Returns {"by", "license", "url"}, or None.
+    Licensed sources first; then official websites, for a NAMED subject the libraries don't have. Skips
+    watermarked and agency pictures, lookalikes, and results that don't name who or what the query asks for."""
+    used = used if used is not None else set()
+    plain = re.sub(r"\s*\b(?:19|20)\d\d\b", "", q).strip() or q   # the libraries' titles rarely carry the year
+    phrases, whole = name_phrases(plain), [name_words(plain)]
+    if phrases:
+        # A long query finds nothing in the libraries ("U.S. Navy escorts tankers Strait of Hormuz"); the
+        # name on its own does, and the look below decides whether that photo suits the line.
+        subjects = [title for title, _photo in wiki_subjects(plain)] or phrases[:2]
+        each = [phrase_words(x) for x in subjects]
+        tries = [(wikipedia_image, plain, each, 2), (commons_images, plain, whole + each, 8), (openverse_images, plain, whole + each, 8)]
+        tries += [(commons_images, x, [n], 3) for x, n in zip(subjects, each) if x.lower() != plain.lower()]
+        tries += [(official_images, plain, whole, 10), (pexels_photo, plain, whole, 8)]
+    else:
+        tries = [(src, plain, whole, 8) for src in (pexels_photo, commons_images, openverse_images)]
+    for src, asked, wanted, most in tries:
         try:
-            hits = src(q)
-        except Exception:
+            hits = src(asked)
+        except Exception as e:
+            print(f"    ({src.__name__} failed: {str(e)[:60]})")
             hits = []
-        for u, title in hits:
-            if not still_ok(src, u, title, names):
+        for h in [h for h in hits if any(still_ok(src, h["url"], h["title"], names) for names in wanted)][:most]:
+            named = re.sub(r"[_\-]+", " ", unquote(f"{h['title']} {h['url'].split('?')[0].rsplit('/', 1)[-1]}"))
+            if h["url"] in used or (NOT_A_PHOTO.search(named) and not NOT_A_PHOTO.search(q)):
                 continue
             try:
-                if _download_img(u, path):
-                    return True
-            except Exception:
+                _download_img(h["url"], path)
+            except Exception as e:
+                print(f"    (couldn't fetch {official_site(h['url']) or urlparse(h['url']).hostname}: {str(e)[:70]})")
                 continue
-    return False
+            if looks <= 0:
+                return None
+            looks -= 1
+            if not looks_right(path, q, line, story):
+                continue
+            used.add(h["url"])
+            print(f"    photo: {h['title'][:60]} ({src.__name__.split('_')[0]}{', ' + h['license'] if h['license'] else ''})")
+            return {"by": h["by"], "license": h["license"], "url": h["url"]}
+    return None
 
 
 _BROLL_GENERIC = {"the", "and", "with", "for", "from", "into", "near", "over", "view", "shot", "video", "footage",
@@ -651,9 +1030,9 @@ def _broll_search_query(q):
 
 
 def pexels_candidates(q, per_page=15):
-    """Pexels' portrait clips for a query, in Pexels' rank order: [{"slug", "link"}] where slug is the
-    clip's description from its pexels.com URL ("a-person-getting-a-water-hose-from-a-fire-truck")
-    and link a ~1080p file (not 4K). American-football clips are refused unless asked for."""
+    """Pexels' portrait clips for a query, in Pexels' rank order: [{"slug", "link", "image"}] where slug is
+    the clip's description from its pexels.com URL ("a-person-getting-a-water-hose-from-a-fire-truck"), link
+    a ~1080p file (not 4K) and image its preview picture. American-football clips are refused unless asked for."""
     r = requests.get("https://api.pexels.com/videos/search", headers={"Authorization": SECRETS["pexels"]["api_key"]},
                      params={"query": _broll_search_query(q), "per_page": per_page, "orientation": "portrait",
                              "size": "medium"}, timeout=30)
@@ -670,7 +1049,7 @@ def pexels_candidates(q, per_page=15):
             continue
         fits = [f for f in files if f["height"] <= 1920]
         pick = max(fits, key=lambda f: f["height"]) if fits else min(files, key=lambda f: f["height"])
-        out.append({"slug": slug, "link": pick["link"]})
+        out.append({"slug": slug, "link": pick["link"], "image": v.get("image") or ""})
     return out
 
 
@@ -700,28 +1079,42 @@ def lift_filter(luma):
     return f",eq=gamma={gamma:.2f}:saturation=1.06"
 
 
-def pexels_video(q, path):
-    """Pick the clip whose description (the pexels.com URL slug) best matches the query, in Pexels'
-    own rank order on ties. Clips that don't match enough are refused (the caller falls back to a
-    still) — a loosely related clip under specific narration misleads viewers. Downloads ~1080p,
-    not 4K. (Previously this took the highest-resolution clip of all results, regardless of match.)
-    A murky clip is refused and the next match tried; a dim one is brightened.
-    News-video b-roll doesn't use this word match: resolver.stock_clip has a model judge the
-    descriptions (word matching took incense smoke for "burning building smoke")."""
+def pexels_video(q, path, line="", story="", used=None, looks=4):
+    """A stock clip that shows `q`, saved to `path` (~1080p, not 4K). As in the news videos, a model picks from
+    Pexels' clip titles and then looks at the frames: matching words took cargo trucks for "fuel tanker
+    trucks" (Dec 25) and left most chapters as photos. A murky clip is refused, a dim one brightened.
+    Returns the clip's link, or None: a loosely related clip under specific narration misleads viewers."""
+    import resolver   # it imports this module, so only here
     want = _stems(q)
-    need = max(1, -(-len(want) // 3))                      # match at least a third of the query's words
-    ranked = []
-    for rank, c in enumerate(pexels_candidates(q, per_page=12)):
-        score = len(want & _stems(c["slug"]))
-        if score >= need:
-            ranked.append((-score, rank, c))
-    for _neg, _rank, c in sorted(ranked, key=lambda t: t[:2])[:3]:
+    pool = [c for c in pexels_candidates(q, per_page=20) if not used or c["link"] not in used]   # no clip twice
+    for _try in range(looks):
+        pick = resolver.judge_stock(q, line, pool)
+        if pick is None:   # no model answered: the title sharing most words with the query, a third at least
+            scores = [len(want & _stems(c["slug"])) for c in pool]
+            pick = scores.index(max(scores)) if scores and max(scores) >= max(1, -(-len(want) // 3)) else -1
+        if pick < 0:
+            return None
+        c = pool.pop(pick)
+        preview = path + ".jpg"   # looked at first: a refused clip then costs 0.1 MB, not a 13 MB download
+        try:
+            fits = not (c.get("image") and _download_img(c["image"], preview)) or looks_right(preview, q, line, story)
+        except Exception:
+            fits = True   # no preview: the frames below decide
+        if os.path.exists(preview):
+            os.remove(preview)
+        if not fits:
+            continue
         open(path, "wb").write(requests.get(c["link"], timeout=180).content)
         luma = clip_luma(path)
         if luma is not None and luma < DARK_REFUSE:
             print(f"    b-roll: {c['slug']} too dark ({luma:.0f}/255), trying the next")
             os.remove(path)
             continue
+        if not looks_right(path, q, line, story, times=(1.5, 6)):
+            os.remove(path)
+            continue
+        if used is not None:
+            used.add(c["link"])
         lift = lift_filter(luma)
         if lift:
             tmp = path + ".lift.mp4"
@@ -733,9 +1126,9 @@ def pexels_video(q, path):
             except (OSError, subprocess.SubprocessError):
                 if os.path.exists(tmp):
                     os.remove(tmp)
-        print(f"    b-roll: {c['slug']} (matched {-_neg}/{len(want)}{', brightened' if lift else ''})")
-        return True
-    return False
+        print(f"    b-roll: {c['slug']}{' (brightened)' if lift else ''}")
+        return c["link"]
+    return None
 
 
 # ---- Real news footage, only when it's free to reuse ------------------------------------------
@@ -972,7 +1365,24 @@ def cover_points(spec):
     return points[:3]
 
 
-def render_cover(spec, work):
+def cover_subjects(spec, headline):
+    """What the cover may show, best first: its own subject; when no free photo shows that, what a model suggests
+    for this headline (asked only then); last, the first chapters' subjects."""
+    cover = spec.get("cover") or {}
+    own = (cover.get("query") or "").strip()
+    if own:
+        yield own
+    try:
+        import resolver
+        ideas = resolver.suggest_slide_pictures(headline, cover.get("subline") or headline, avoid=[own]).get("best") or []
+    except Exception as e:
+        print(f"    (no picture ideas for the cover: {str(e)[:60]})")
+        ideas = []
+    yield from [idea["subject"] for idea in ideas[:3]]
+    yield from [c["visual"]["query"] for c in spec["chapters"][:3] if c["visual"].get("query")]
+
+
+def render_cover(spec, work, used=None, photos=None):
     """Opening frame + thumbnail, drawn by the SAME card engine as the daily image posts
     (src/cardEngine.ts, 9:16 'story' format, via scripts/render_assets.py) so a Deep Dive looks like
     a GreaterNews card in the feed. Needs a built dist/. Returns the PNG path, or None (the build
@@ -982,10 +1392,23 @@ def render_cover(spec, work):
     if not headline:
         print("  (no cover headline in spec - skipping the cover card)")
         return None
-    query = cover.get("query") or next(
-        (c["visual"]["query"] for c in spec["chapters"] if c["visual"]["type"] == "still"), "")
+    query = (cover.get("query") or "").strip()
     photo_url, jpg = None, os.path.join(work, "cover_photo.jpg")
-    if query and find_still(query, jpg):
+    if used is not None:
+        used |= set(cover.get("reject") or [])
+    credit, tried = None, set()
+    for q in cover_subjects(spec, headline):
+        if q.lower() in tried:
+            continue
+        tried.add(q.lower())
+        credit = find_still(q, jpg, headline, headline, used)
+        if credit is not None:
+            query = q
+            break
+    spec["_cover"] = {"query": query, "source": (credit or {}).get("url") or ""}
+    if credit is not None:
+        if photos is not None:
+            photos.append(credit)
         with Image.open(jpg) as im:
             im = im.convert("RGB")
             im.thumbnail((1600, 1600))
@@ -1139,6 +1562,101 @@ def add_music(video_in, out_path, music):
             "-ar", "48000", "-ac", "2", out_path])
 
 
+def soft_photo(im):
+    """A photo across the width of the frame over a blurred, darker copy of itself, its top and bottom edges
+    faded into the copy (hard edges looked like a mistake). Twice the frame's size, for a smooth zoom."""
+    big_w, big_h = 2 * W, 2 * H
+    back = ImageOps.fit(im, (W // 4, H // 4)).filter(ImageFilter.GaussianBlur(14)).point(lambda v: int(v * 0.8))
+    canvas = back.resize((big_w, big_h), Image.BICUBIC)
+    grow = min(1.35, max(1.0, im.width / im.height / 1.2))   # a very wide one is brought closer
+    front = im.resize((round(big_w * grow), round(big_w * grow * im.height / im.width)), Image.LANCZOS)
+    left = (front.width - big_w) // 2
+    front = front.crop((left, 0, left + big_w, front.height))
+    fade = min(220, front.height // 5)
+    edge = Image.new("L", (1, front.height), 255)
+    for y in range(fade):
+        shade = round(255 * (0.5 - 0.5 * math.cos(math.pi * y / fade)))
+        edge.putpixel((0, y), shade)
+        edge.putpixel((0, front.height - 1 - y), shade)
+    canvas.paste(front, (0, round(big_h * 0.44 - front.height / 2)), edge.resize(front.size))
+    return canvas
+
+
+def photo_layout(asset, ready, i, dur):
+    """(ffmpeg input, filter) that shows a photo for `dur` seconds: a wide one is panned across, a phone-shaped
+    one fills the frame, anything else (squares, headshots, small pictures) is shown whole with soft edges."""
+    with Image.open(asset) as opened:
+        im = opened.convert("RGB")
+    shape = im.width / im.height
+    if shape > 1.2 and im.height >= 800:   # smaller ones turned to mush when blown up to the full height
+        p = f"min(1,t/{dur:.3f})"
+        ease = f"(0.5-0.5*cos(PI*{p}))"    # ease in and out, across 70% of the width, left and right in turn
+        x = f"(iw-2160)*(0.5{'+' if i % 2 == 0 else '-'}0.7*({ease}-0.5))"
+        return (["-loop", "1", "-i", asset],
+                f"[0:v]scale=-2:3840,crop=2160:3840:x='{x}':y=0,scale={W}:{H},setsar=1[bg]")
+    fills = shape <= 0.68 and im.height >= 800
+    # Tall crops keep more of the top, where the heads are.
+    (ImageOps.fit(im, (2 * W, 2 * H), Image.LANCZOS, centering=(0.5, 0.35)) if fills else soft_photo(im)).save(ready, quality=95)
+    frames = max(1, int(dur * 30))
+    peak = 0.15 if fills else 0.22
+    ease = f"(1-pow(1-min(1,on/{max(1, frames - 1)}),2))"
+    z = f"(1+{peak}*{ease})" if i % 2 == 0 else f"({1 + peak}-{peak}*{ease})"
+    return (["-i", ready], f"[0:v]zoompan=z='{z}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                           f":s={W}x{H}:fps=30,setsar=1[bg]")
+
+
+def pick_visual(vis, base, line, story, dur, used_clips, used, credits, photos):
+    """(kind, file, clip, source) for a chapter: what the spec asks for; for a b-roll chapter then another
+    filmed subject for the same line (people watch moving pictures far more than photos); then a photo of
+    it; then whatever else a model suggests. Every pick is looked at first. The file is None when nothing fits. vis["reject"]: pictures the editor turned down in an earlier build, vis["why"]: the editor's reason."""
+    used |= set(vis.get("reject") or [])
+    used_clips |= set(vis.get("reject") or [])
+    why = (vis.get("why") or "").strip()
+    seen_line = line + (f" (The editor turned down the last picture for this: {why})" if why else "")
+
+    def still(q):
+        credit = find_still(q, base + ".jpg", seen_line, story, used)
+        if credit is None:
+            return None
+        photos.append(credit)
+        return "still", base + ".jpg", None, credit["url"]
+
+    def broll(q):
+        link = pexels_video(q, base + ".mp4", seen_line, story, used)
+        return ("broll", base + ".mp4", None, link) if link else None
+
+    q = vis["query"]
+    if vis["type"] == "clip":
+        clip = find_clip(vis, base + ".clip", used_clips)
+        if clip:
+            start = clip["start"] if clip["start"] is not None else _clip_start(duration(clip["path"]), dur)
+            # The owner's own file and newsroom footage were chosen for this chapter already.
+            if vis.get("file") or looks_right(clip["path"], q, seen_line, story, times=(start + 1, start + dur / 2)):
+                if clip["credit"]:
+                    credits.append(clip["credit"])
+                return "clip", clip["path"], clip, (clip["credit"] or {}).get("title") or clip["path"]
+    found = broll(q) if vis["type"] == "broll" else still(q)
+    if found:
+        return found
+    try:
+        import resolver
+        fresh = resolver.suggest_slide_pictures(story, line, avoid=[q], why=why)
+    except Exception as e:
+        print(f"    (no fresh picture ideas: {str(e)[:60]})")
+        fresh = {}
+    tries = []
+    if vis["type"] == "broll":   # another filmed subject first, then a photo of this one
+        tries = [("broll", subject) for subject in (fresh.get("broll") or [])[:3]] + [("photo", q)]
+    tries += [(idea["kind"], idea["subject"]) for idea in (fresh.get("best") or [])[:4]]
+    for kind, subject in dict.fromkeys(tries):
+        found = broll(subject) if kind == "broll" else still(subject)
+        if found:
+            if subject != q:
+                print(f"    chapter picture: '{subject}' instead of '{q}'")
+            return found
+    return vis["type"], None, None, ""
+
+
 def build(spec):
     slug = spec["slug"]
     for old in glob.glob(os.path.join(tempfile.gettempdir(), "gn-dd-*")):
@@ -1148,15 +1666,20 @@ def build(spec):
     shutil.copy(POPPINS_BOLD, os.path.join(work, "Poppins-Bold.ttf"))
     brand = os.path.join(work, "brand.png")
     brand_header(brand)
-    cap_style = spec.get("captions", "word")
+    cap_style = "word" if spec.get("captions", "word") == "word" else caption_look(spec)   # "highlight": they take turns
+    print(f"  captions: {cap_style}")
     voice = spec.get("voice", "elevenlabs")
-    groq_voice = spec.get("groq_voice")
+    groq_voice = spec.get("groq_voice") or "hannah"   # Deep Dives are read by a woman's voice (owner, Dec 26)
     cache, segments = {}, []
     used_clips, credits = set(), []   # don't reuse one clip twice; credit every clip in the post
+    used, photos = set(), []          # the same for photos and stock clips
+    story = (spec.get("cover") or {}).get("headline") or spec.get("title") or slug
+    at, shown_at = 0.0, []            # when each chapter is on screen, so the reviewer sees every one
 
     # Opening card — the same design as the daily image posts; also saved as the video thumbnail.
-    cover = render_cover(spec, work)
+    cover = render_cover(spec, work, used, photos)
     if cover:
+        at += COVER_SECS
         shutil.copy(cover, os.path.join(OUT_DIR, f"{slug}_cover.png"))
         segments.append(still_segment(cover, COVER_SECS, os.path.join(work, "seg_cover.mp4")))
         print(f"  cover card OK -> content/deep-dive/{slug}_cover.png")
@@ -1174,7 +1697,8 @@ def build(spec):
     try:
         import news_footage
         for i, f in news_footage.footage_for_deep_dive(spec, log=print).items():
-            if i < len(chapters) and not chapters[i]["visual"].get("file"):
+            turned_down = chapters[i]["visual"].get("reject") or [] if i < len(chapters) else []
+            if i < len(chapters) and not chapters[i]["visual"].get("file") and os.path.basename(f["path"]) not in turned_down:
                 chapters[i]["visual"] = {**chapters[i]["visual"], "type": "clip", "file": f["path"], "start": 0,
                                          "credit": f["by"], "license": f["license"], "url": f["url"]}
                 print(f"  chapter {i + 1}: real footage from {f['by']} ({f['shows']})")
@@ -1183,24 +1707,21 @@ def build(spec):
     for i, ch in enumerate(chapters):
         mp3, words = voiced[i]
         write_ass(digitize_words(words), os.path.join(work, f"cap{i:02d}.ass"), cap_style)
-        dur = duration(mp3) + 0.4
+        dur = duration(mp3) + 0.3   # a breath between chapters; the voice's own silence is cut
 
         vis = ch["visual"]
         key = (vis["type"], vis["query"], vis.get("file"))
         if key not in cache:
-            base = os.path.join(work, f"a{len(cache)}")
-            clip = find_clip(vis, base + ".clip", used_clips) if vis["type"] == "clip" else None
-            if clip:
-                cache[key] = ("clip", clip["path"], clip)
-                if clip["credit"]:
-                    credits.append(clip["credit"])
-            elif vis["type"] == "broll" and pexels_video(vis["query"], base + ".mp4"):
-                cache[key] = ("broll", base + ".mp4", None)
-            elif find_still(vis["query"], base + ".jpg"):  # stills, and broll/clips with nothing that truly matches
-                cache[key] = ("still", base + ".jpg", None)
-            else:
-                cache[key] = (vis["type"], None, None)
-        kind, asset, clip = cache[key]
+            cache[key] = pick_visual(vis, os.path.join(work, f"a{len(cache)}"), ch["say"], story, dur,
+                                     used_clips, used, credits, photos)
+        kind, asset, clip, source = cache[key]
+        if not asset:   # nothing fits: the cover's photo, or the last chapter's, rather than a black screen
+            cover_photo = os.path.join(work, "cover_photo.jpg")
+            asset = cover_photo if os.path.exists(cover_photo) else next(
+                (a for k, a, _c, _s in reversed(list(cache.values())) if k == "still" and a), None)
+            kind = "still" if asset else kind
+        shown_at.append({"t": round(at + dur / 2, 1), "query": vis["query"], "line": ch["say"][:120], "source": source})
+        at += dur
         overlay = brand
 
         if kind == "clip" and asset:   # real news footage, muted under the narration
@@ -1212,38 +1733,8 @@ def build(spec):
         elif kind == "broll" and asset:
             vin = ["-stream_loop", "-1", "-i", asset]
             bg_fc = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[bg]"
-        elif asset:  # still: pan WIDE images side-to-side (clean, full-frame); blurred-fill for tall ones
-            n_frames = max(1, int(dur * 30))
-            try:
-                with Image.open(asset) as _im:
-                    wide = (_im.width / _im.height) > (W / H)  # wider than the 9:16 frame
-            except Exception:
-                wide = False
-            if wide:  # fill the height, slowly pan across the full width (no blur, no crop loss)
-                vin = ["-loop", "1", "-i", asset]
-                p = f"min(1,t/{dur:.3f})"
-                ease = f"(0.5-0.5*cos(PI*{p}))"                 # ease in and out
-                travel = 0.7                                    # pan across 70% of the width (gentler)
-                xexpr = (f"(iw-2160)*(0.5+{travel}*({ease}-0.5))" if i % 2 == 0
-                         else f"(iw-2160)*(0.5-{travel}*({ease}-0.5))")  # alt L<->R, centred
-                bg_fc = (f"[0:v]scale=-2:3840,crop=2160:3840:x='{xexpr}':y=0,"
-                         f"scale={W}:{H},setsar=1[bg]")
-            else:  # very tall image: fit the whole thing over a blurred fill, ease-out zoom
-                vin = ["-i", asset]
-                peak = 1.22
-                t = f"min(1,on/{max(1, n_frames - 1)})"
-                ease = f"(1-pow(1-{t},2))"
-                z = (f"(1.0+{peak - 1.0:.3f}*{ease})" if i % 2 == 0
-                     else f"({peak:.3f}-{peak - 1.0:.3f}*{ease})")
-                kb = (f"zoompan=z='{z}':d={n_frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-                      f":s={W}x{H}:fps=30")
-                bg_fc = (
-                    "[0:v]split=2[kbb][kbf];"
-                    "[kbb]scale=2160:3840:force_original_aspect_ratio=increase,crop=2160:3840,"
-                    "boxblur=30:2,eq=brightness=-0.10[kbg];"
-                    "[kbf]scale=2160:3840:force_original_aspect_ratio=decrease[kfg];"
-                    f"[kbg][kfg]overlay=(W-w)/2:(H-h)/2,{kb},setsar=1[bg]"
-                )
+        elif asset:
+            vin, bg_fc = photo_layout(asset, os.path.join(work, f"photo{i:02d}.jpg"), i, dur)
         else:
             vin = ["-f", "lavfi", "-i", f"color=c=0x0b0b0d:s={W}x{H}:r=30"]
             bg_fc = f"[0:v]scale={W}:{H},setsar=1[bg]"
@@ -1279,7 +1770,10 @@ def build(spec):
     # Footage credits for the post text (deep_dive_publish.py) - rewritten every build so a rebuild
     # without clips doesn't leave stale credits behind.
     with open(os.path.join(OUT_DIR, f"{slug}_credits.json"), "w", encoding="utf-8", newline="\n") as h:
-        json.dump({"footage": credits, "music": track_credit(music)}, h, indent=2, ensure_ascii=False)
+        json.dump({"footage": credits, "photos": photos, "music": track_credit(music), "captions": cap_style, "chapters": shown_at,
+                   "cover": spec.get("_cover") or {}}, h,
+                  indent=2, ensure_ascii=False)
+    level(out)   # as loud as the news Reels (loudness.py)
     print(f"Done: {out}  ({duration(out):.1f}s)")
     shutil.rmtree(work, ignore_errors=True)  # free the temp assets/segments
 
