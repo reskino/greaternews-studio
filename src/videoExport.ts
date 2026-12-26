@@ -2,7 +2,7 @@ import type { CardOptions } from './cardEngine';
 import { drawCard, formatSizes } from './cardEngine';
 import { PROXY, proxyFetch } from './proxy';
 import { speakable } from './speakable';
-import { pauseStarts, tokenMap } from './voiceTiming';
+import { leadingSilence, pauseStarts, tokenMap } from './voiceTiming';
 import { buildScenes, captionAlpha, drawBlurredCover, drawBrandBug, drawMediaFrame, drawOverlay, drawSubtitle, estimatedStarts, openerCut, openerView, shareOpenerClip } from './videoScenes';
 import type { BeatClip, BeatMedia, VideoScene } from './videoScenes';
 import { scheduleBed } from './videoAudio';
@@ -49,7 +49,7 @@ const MOTION: Record<VideoMotion, MotionSpec> = {
 };
 
 const HOLD_MS = 300;
-const TAIL_MS = 450; // after the last word (the voice starts 200 ms in); it was 900, a still card nobody waits for
+const TAIL_MS = 250; // after the voice; it was longer, a still card nobody waits for
 const FPS = 30;
 const AUDIO_SR = 48000; // encode audio at 48k so AAC/opus is universally compatible
 const VIDEO_BITRATE = 8_000_000;
@@ -167,6 +167,16 @@ export function sceneWeights(slideCount: number, pieces: VoicePiece[]) {
 
 type Voiceover = { buffer: AudioBuffer; starts: number[] | null };
 
+// The recording from its first sound on, and how much silence was cut (ms).
+function fromFirstSound(buffer: AudioBuffer): { buffer: AudioBuffer; cutMs: number } {
+  const cutMs = leadingSilence(buffer.getChannelData(0), buffer.sampleRate);
+  const skip = Math.round((cutMs / 1000) * buffer.sampleRate);
+  if (!skip) return { buffer, cutMs: 0 };
+  const cut = new AudioBuffer({ length: buffer.length - skip, numberOfChannels: buffer.numberOfChannels, sampleRate: buffer.sampleRate });
+  for (let c = 0; c < buffer.numberOfChannels; c += 1) cut.copyToChannel(buffer.getChannelData(c).subarray(skip), c);
+  return { buffer: cut, cutMs };
+}
+
 // Fetch narration and decode it to a 48k AudioBuffer. No live AudioContext needed — an
 // OfflineAudioContext decodes and resamples, which also works in headless renders. The PC's voice
 // helper also sends when each word starts (X-Word-Times, ms), so captions follow the real voice.
@@ -187,7 +197,8 @@ async function fetchVoiceover(voice: VideoVoice, text: string, voiceName?: strin
   }
   const bytes = await response.arrayBuffer();
   const decodeCtx = new OfflineAudioContext(1, 1, AUDIO_SR);
-  return { buffer: await decodeCtx.decodeAudioData(bytes), starts };
+  const { buffer, cutMs } = fromFirstSound(await decodeCtx.decodeAudioData(bytes));
+  return { buffer, starts: starts && starts.map((ms) => Math.max(0, ms - cutMs)) };
 }
 
 // The voice as the timeline needs it: the audio, the pieces it says, each piece's spoken words, and
@@ -500,7 +511,7 @@ async function fetchMusic(url: string): Promise<AudioBuffer | null> {
       return null;
     }
     const decodeCtx = new OfflineAudioContext(1, 1, AUDIO_SR);
-    return await decodeCtx.decodeAudioData(await response.arrayBuffer());
+    return fromFirstSound(await decodeCtx.decodeAudioData(await response.arrayBuffer())).buffer;
   } catch {
     return null;
   }
@@ -519,9 +530,9 @@ async function renderAudioMix(sound: VideoSound, musicBuffer: AudioBuffer | null
     // Under the voice: about 14 dB below it (0.2 was ~18 dB, too faint to notice). Music on its own (the
     // music edition) plays at a normal listening level; 0.4 is kept for the generated bed.
     const level = voiceBuffer ? 0.3 : musicBuffer ? 0.9 : 0.4;
-    master.gain.setValueAtTime(0.0001, 0);
-    master.gain.exponentialRampToValueAtTime(level, 0.6);
-    master.gain.setValueAtTime(level, Math.max(0.6, durSec - 1.2));
+    master.gain.setValueAtTime(level * 0.3, 0); // heard from the first frame, full a moment later
+    master.gain.linearRampToValueAtTime(level, 0.3);
+    master.gain.setValueAtTime(level, Math.max(0.3, durSec - 1.2));
     master.gain.exponentialRampToValueAtTime(0.0001, durSec);
     master.connect(octx.destination);
     if (musicBuffer) {
@@ -539,7 +550,7 @@ async function renderAudioMix(sound: VideoSound, musicBuffer: AudioBuffer | null
     const source = octx.createBufferSource();
     source.buffer = voiceBuffer;
     source.connect(octx.destination);
-    source.start(0.2);
+    source.start(0);
   }
 
   return octx.startRendering();
@@ -734,9 +745,9 @@ async function exportViaMediaRecorder(
     if (hasMusic) {
       const master = audioCtx.createGain();
       const level = voiceBuffer ? 0.3 : musicBuffer ? 0.9 : 0.4; // same levels as renderAudioMix
-      master.gain.setValueAtTime(0.0001, now);
-      master.gain.exponentialRampToValueAtTime(level, now + 0.6);
-      master.gain.setValueAtTime(level, now + Math.max(0.6, fullSeconds - 1.2));
+      master.gain.setValueAtTime(level * 0.3, now);
+      master.gain.linearRampToValueAtTime(level, now + 0.3);
+      master.gain.setValueAtTime(level, now + Math.max(0.3, fullSeconds - 1.2));
       master.gain.exponentialRampToValueAtTime(0.0001, now + fullSeconds);
       master.connect(dest);
       if (musicBuffer) {
@@ -754,7 +765,7 @@ async function exportViaMediaRecorder(
       const source = audioCtx.createBufferSource();
       source.buffer = voiceBuffer;
       source.connect(dest);
-      source.start(now + 0.2);
+      source.start(now);
     }
 
     recordStream = new MediaStream([...videoStream.getVideoTracks(), ...dest.stream.getAudioTracks()]);

@@ -204,25 +204,45 @@ def publish_reel(page_id, token, video_path, description, scheduled_ts=None, sta
     raise RuntimeError(f"reel {video_id} not published: {problem}")
 
 
-def set_cover(video_id, token, image_path, tries=6, pause=20):
-    """Give a Reel its own cover (a Deep Dive's cover card). The Reels call takes none, so it is added to the
-    uploaded video, which Facebook may still be preparing: hence the tries. True when Facebook accepted it;
-    otherwise the Reel simply shows one of its own frames."""
-    for n in range(tries):
-        try:
-            with open(image_path, "rb") as handle:
-                r = requests.post(f"{GRAPH}/{video_id}/thumbnails", timeout=120,
-                                  data={"is_preferred": "true", "access_token": token},
-                                  files={"source": (os.path.basename(image_path), handle, "image/png")})
-            if r.ok and r.json().get("success", True):
-                return True
-            problem = r.text[:160]
-        except (OSError, ValueError, requests.RequestException) as e:
-            problem = str(e)[:160]
-        if n < tries - 1:
+def cover_path(item):
+    """The picture a video gets as its cover: a Deep Dive's cover card, or the story's own 9:16 card, which is
+    made next to its video. None when there is no such picture."""
+    video = item.get("video") or ""
+    for name in (item.get("thumb"), f"{os.path.splitext(video)[0]}.png" if video else None):
+        path = os.path.join(ROOT, "content", name) if name else None
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def set_covers(items, token, patience=360, pause=20):
+    """Give each Reel its headline card as the cover (owner, Dec 26). Left alone, Facebook picks a frame of the
+    video, often with half a caption across it. The Reels call takes no cover, so it is added to the uploaded
+    video, which Facebook may still be preparing: hence the rounds. item["coverSet"] says whether it was taken."""
+    waiting = [item for item in items if cover_path(item)]
+    until, problems = time.time() + patience, {}
+    while waiting:
+        for item in list(waiting):
+            path = cover_path(item)
+            try:
+                with open(path, "rb") as handle:
+                    r = requests.post(f"{GRAPH}/{item['postId']}/thumbnails", timeout=60,
+                                      data={"is_preferred": "true", "access_token": token},
+                                      files={"source": (os.path.basename(path), handle, "image/png")})
+                item["coverSet"] = bool(r.ok and r.json().get("success", True))
+                problems[item["postId"]] = r.text[:160]
+            except (OSError, ValueError, requests.RequestException) as e:
+                item["coverSet"] = False
+                problems[item["postId"]] = str(e).replace(token, "…")[:160]
+            if item["coverSet"]:
+                print(f"  cover set: {os.path.basename(path)}")
+                waiting.remove(item)
+        if waiting and time.time() + pause > until:
+            for item in waiting:
+                print(f"  cover not set for {item['postId']}: {problems[item['postId']]}")
+            return
+        if waiting:
             time.sleep(pause)
-    print(f"  cover not set: {problem}")
-    return False
 
 
 def publish_facebook(item, creds, scheduled_ts=None):
@@ -240,18 +260,10 @@ def publish_facebook(item, creds, scheduled_ts=None):
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"video not found: {video_path}")
         seconds = video_seconds(video_path)
-        # Optional cover (a Deep Dive's cover card) so the page shows the headline card, not whatever frame
-        # Facebook picks.
-        thumb = item.get("thumb")
-        thumb_path = os.path.join(ROOT, "content", thumb) if thumb else None
-        if thumb_path and not os.path.exists(thumb_path):
-            thumb_path = None
         if not item.get("asVideo") and seconds and 3 <= seconds <= REEL_MAX_SECONDS:
             try:
                 reel_id = publish_reel(page_id, token, video_path, item["text"], scheduled_ts)
-                item["format"] = "reel"
-                if thumb_path:
-                    item["coverSet"] = set_cover(reel_id, token, thumb_path)
+                item["format"] = "reel"   # its cover is added once every post is in (set_covers)
                 return reel_id
             except Exception as e:   # the story still goes out, as an ordinary video
                 print(f"  reel failed ({str(e)[:160]}) — posting as an ordinary video instead")
@@ -259,6 +271,7 @@ def publish_facebook(item, creds, scheduled_ts=None):
         if scheduled_ts:
             vdata["published"] = "false"
             vdata["scheduled_publish_time"] = str(scheduled_ts)
+        thumb_path = cover_path(item)
         with open(video_path, "rb") as handle:
             files = {"source": handle}
             thumb_handle = open(thumb_path, "rb") if thumb_path else None
@@ -524,6 +537,10 @@ def main():
             print(f"FAILED on {platform}: {error}")
 
     save_queue(queue_path, queue)
+    reels = [item for item in to_post if item.get("format") == "reel" and item.get("status") in ("scheduled", "posted")]
+    if reels:
+        set_covers(reels, creds["facebook"]["page_token"])
+        save_queue(queue_path, queue)
     remaining = len([item for item in queue.get("items", []) if item.get("status", "pending") == "pending"])
     print(f"Done: {posted} posted, {scheduled} scheduled, {remaining} still pending.")
 

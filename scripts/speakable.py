@@ -11,7 +11,9 @@ percentages, ordinals, decimals, years, scores and common units are spelled out 
 Run it to see the self-test: python scripts/speakable.py
 """
 
+import io
 import re
+import wave
 
 ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
@@ -327,6 +329,48 @@ def heard_pieces(heard):
     return out
 
 
+def loudness(pcm, rate, channels=1):
+    """16-bit audio -> (the level of every 10 ms, the level up to which that is silence)."""
+    import numpy as np
+    step = rate // 100 * channels
+    samples = np.frombuffer(pcm[:len(pcm) // (2 * step) * 2 * step], dtype=np.int16).reshape(-1, step).astype(float)
+    level = np.sqrt((samples ** 2).mean(axis=1))
+    return level, float(np.sort(level)[int(len(level) * 0.95)]) * 0.03 if len(level) else 0.0
+
+
+def starts_on_sound(starts, words, audio):
+    """Word starts (seconds) put where the voice is really heard. Speech-to-text gives one line in six 0.35-0.6 s too
+    early, at the start of the pause before it, so the next slide and caption came in while the last word was still
+    being said. A new sentence follows a pause: its first word starts where the longest pause nearby ends. Any other
+    word that starts in silence moves to the next sound. Of 48 line starts in nine narrations 12 were off by more than
+    0.1 s, and none after this (Dec 26). Audio that isn't a WAV keeps the starts it has."""
+    try:
+        with wave.open(io.BytesIO(audio)) as w:
+            if w.getsampwidth() != 2:
+                return starts
+            level, quiet = loudness(w.readframes(w.getnframes()), w.getframerate(), w.getnchannels())
+    except (wave.Error, EOFError, ImportError):
+        return starts
+    pauses, begin = [], None
+    for f, value in enumerate(level):
+        if value <= quiet:
+            begin = f if begin is None else begin
+        elif begin is not None:
+            if f - begin >= 15:
+                pauses.append((begin, f))
+            begin = None
+    out = []
+    for k, start in enumerate(starts):
+        f = round(start * 100)
+        if k and re.search(r"[.!?][\"'”’)]*$", words[k - 1]):
+            near = [p for p in pauses if f - 35 <= p[1] <= f + 75]
+            f = max(near, key=lambda p: p[1] - p[0])[1] if near else f
+        else:
+            f = next((g for g in range(f, min(len(level), f + 100)) if level[g] > quiet), f)
+        out.append(max(f / 100, out[-1] + 0.08) if out else f / 100)
+    return out
+
+
 def word_starts(audio, text, keys, filename="voice.wav", mime="audio/wav"):
     """When each word of `text` starts in its voiced audio (the voice said speakable(text)), in
     seconds, from speech-to-text. None when it can't be worked out."""
@@ -337,6 +381,7 @@ def word_starts(audio, text, keys, filename="voice.wav", mime="audio/wav"):
     starts = align_starts(spoken, heard_pieces(heard))
     if starts is None:
         return None
+    starts = starts_on_sound(starts, spoken, audio)
     return [starts[j] for j in token_map(text.split(), spoken)]
 
 
@@ -377,4 +422,18 @@ if __name__ == "__main__":
     ok = all(b - a > 0.1 for a, b in zip(times, times[1:])) and times[1] == 1.86 and times[6] == 3.38
     bad += not ok
     print(("ok  " if ok else "FAIL"), "words heard together ->", [round(t, 2) for t in times])
+    # A second of sound, half a second of silence, a second of sound, and a short pause before the last word. "During"
+    # was put into the pause, "and" at the start of the short one.
+    pcm = b"".join((b"\x00\x20\x00\xe0" if loud else b"\x00\x00\x00\x00") * (rate_ms * 8)
+                   for loud, rate_ms in ((1, 1000), (0, 500), (1, 1000), (0, 200), (1, 600)))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    got = starts_on_sound([0.0, 0.7, 1.15, 1.9, 2.52], "was hit. During the and".split(), out.getvalue())
+    ok = got == [0.0, 0.7, 1.5, 1.9, 2.7] and starts_on_sound([0.5], ["mp3"], b"not a wav") == [0.5]
+    bad += not ok
+    print(("ok  " if ok else "FAIL"), "starts on sound ->", got)
     print("all ok" if not bad else f"{bad} failed")

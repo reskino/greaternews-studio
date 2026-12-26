@@ -666,8 +666,8 @@ def duration(path):
 
 def brand_header(path):
     """Transparent overlay for the chapters: the GN badge in the top right corner, in the place and look it has on
-    the opening card and in the short videos (src/cardEngine.ts logoRect; owner, Dec 26). It used to stand in the
-    middle with the name beside it, on a dark fade; the opening and closing cards carry the name."""
+    the cover and in the short videos (src/cardEngine.ts logoRect; owner, Dec 26). It used to stand in the
+    middle with the name beside it, on a dark fade; the cover and the closing card carry the name."""
     # Below the phone's notch and Facebook's top bar, and inside the ~6% that taller phones cut off each side.
     s, x, y = LOGO_SIZE, round(W * 0.915) - LOGO_SIZE, LOGO_TOP
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1326,7 +1326,6 @@ def overlay_with_label(brand_png, label, y, out):
     return out
 
 
-COVER_SECS = 1.8   # opening card (also the Facebook thumbnail)
 END_SECS = 2.2     # closing brand card
 SEG_ENCODE = ["-r", "30", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-video_track_timescale", "30000",
               "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
@@ -1371,7 +1370,7 @@ def cover_subjects(spec, headline):
 
 
 def render_cover(spec, work, used=None, photos=None):
-    """Opening frame + thumbnail, drawn by the SAME card engine as the daily image posts
+    """The Reel's cover on Facebook (not part of the video), drawn by the SAME card engine as the daily image posts
     (src/cardEngine.ts, 9:16 'story' format, via scripts/render_assets.py) so a Deep Dive looks like
     a GreaterNews card in the feed. Needs a built dist/. Returns the PNG path, or None (the build
     carries on without a cover)."""
@@ -1538,7 +1537,7 @@ def add_music(video_in, out_path, music):
         pre = "lowpass=f=850,"
     else:
         bed_in = ["-stream_loop", "-1", "-i", os.path.join(ROOT, "public", "music", music)]
-        pre = ""
+        pre = "silenceremove=start_periods=1:start_threshold=-50dB,"   # some tracks start with up to 2.7 s of nothing
     fade_out = max(0.0, dur - 1.5)
     fc = (
         f"[1:a]{pre}afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out:.2f}:d=1.5,volume=0.24,"
@@ -1664,12 +1663,11 @@ def build(spec):
     story = (spec.get("cover") or {}).get("headline") or spec.get("title") or slug
     at, shown_at = 0.0, []            # when each chapter is on screen, so the reviewer sees every one
 
-    # Opening card — the same design as the daily image posts; also saved as the video thumbnail.
+    # The card is only the cover. It used to open the video too, 1.8 seconds without a voice: now the first chapter's
+    # voice, caption and picture start with the first frame (owner, Dec 26).
     cover = render_cover(spec, work, used, photos)
     if cover:
-        at += COVER_SECS
         shutil.copy(cover, os.path.join(OUT_DIR, f"{slug}_cover.png"))
-        segments.append(still_segment(cover, COVER_SECS, os.path.join(work, "seg_cover.mp4")))
         print(f"  cover card OK -> content/deep-dive/{slug}_cover.png")
 
     # Guarantee the spoken brand sign-off closes every deep dive

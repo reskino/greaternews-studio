@@ -878,6 +878,10 @@ def main():
                 copyright_watch(label, notes, problems)
             except Exception as e:
                 problems.append(f"Copyright check of the news footage failed ({e}): look at the Reels in Meta Business Suite.")
+            uncovered = [headline_of(it)[:50] for it in queue_items(label) if it.get("coverSet") is False]
+            if uncovered:
+                notes.append("Facebook didn't take the headline card as the cover of: " + "; ".join(uncovered)
+                             + ". It shows a frame of the video there.")
         items = queue_items(label)
 
     dd = None

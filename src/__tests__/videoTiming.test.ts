@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { closeLine, sceneWeights, spokenWeight, voicePieces } from '../videoExport';
 import { closeQuestion, estimatedStarts, wordAt } from '../videoScenes';
-import { pauseStarts, tokenMap } from '../voiceTiming';
+import { leadingSilence, pauseStarts, tokenMap } from '../voiceTiming';
 import { speakable } from '../speakable';
 
 describe('spokenWeight', () => {
@@ -40,6 +40,26 @@ describe('voicePieces', () => {
 
   it('never says the sign-off twice', () => {
     expect(closeLine('Follow GreaterNews.')).toBe('What do you think? Tell us in the comments.');
+  });
+});
+
+describe('leadingSilence', () => {
+  const rate = 24000;
+  // `quiet` ms of silence (with a faint hiss, as some recordings have), then two seconds of sound.
+  const recording = (quiet: number, hiss = 0) => Float32Array.from({ length: ((quiet + 2000) * rate) / 1000 }, (_, i) =>
+    (i < (quiet * rate) / 1000 ? hiss : 0.3) * Math.sin(i / 5));
+
+  it('finds the first sound and leaves a little air before it', () => {
+    expect(leadingSilence(recording(440), rate)).toBe(410);
+    expect(leadingSilence(recording(2660), rate)).toBe(2630);
+    expect(leadingSilence(recording(530, 0.002), rate)).toBe(500);
+  });
+
+  it('cuts nothing from a recording that starts at once, or that is silent', () => {
+    expect(leadingSilence(recording(0), rate)).toBe(0);
+    expect(leadingSilence(recording(20), rate)).toBe(0);
+    expect(leadingSilence(new Float32Array(rate), rate)).toBe(0);
+    expect(leadingSilence(new Float32Array(0), rate)).toBe(0);
   });
 });
 

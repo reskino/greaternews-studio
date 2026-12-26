@@ -61,22 +61,32 @@ export function syllables(word: string) {
 
 type Gap = { start: number; end: number; len: number };
 
-/** Start time (ms) of every spoken word, from the audio alone. `segments` are the spoken words of
- *  each slide, in order; the boundaries between them are snapped to pauses in the voice (a sentence
- *  end always pauses), and the words inside a slide are spread by syllables. null if it can't tell. */
-export function pauseStarts(samples: Float32Array, sampleRate: number, segments: string[][]): number[] | null {
-  const frame = Math.max(1, Math.round(sampleRate * 0.01)); // 10ms
-  const frames = Math.floor(samples.length / frame);
-  if (frames < 50 || segments.length === 0) return null;
-  const rms = new Float32Array(frames);
-  for (let f = 0; f < frames; f += 1) {
+/** Loudness of every 10 ms, and what counts as loud in this recording. */
+function loudness(samples: Float32Array, sampleRate: number) {
+  const frame = Math.max(1, Math.round(sampleRate * 0.01));
+  const rms = new Float32Array(Math.floor(samples.length / frame));
+  for (let f = 0; f < rms.length; f += 1) {
     let sum = 0;
     for (let s = f * frame; s < (f + 1) * frame; s += 1) sum += samples[s] * samples[s];
     rms[f] = Math.sqrt(sum / frame);
   }
-  const sorted = Array.from(rms).sort((a, b) => a - b);
-  const loud = sorted[Math.floor(frames * 0.95)];
-  if (!loud) return null;
+  return { rms, loud: rms.slice().sort()[Math.floor(rms.length * 0.95)] ?? 0 };
+}
+
+/** Milliseconds of silence before the first sound, less a little air so that sound isn't clipped. The voices send
+ *  0.2-0.7 s of it and some music tracks up to 2.7 s; a video should sound from its first frame (owner, Dec 26). */
+export function leadingSilence(samples: Float32Array, sampleRate: number): number {
+  const { rms, loud } = loudness(samples, sampleRate);
+  return Math.max(0, rms.findIndex((v) => v > loud * 0.03) * 10 - 30);
+}
+
+/** Start time (ms) of every spoken word, from the audio alone. `segments` are the spoken words of
+ *  each slide, in order; the boundaries between them are snapped to pauses in the voice (a sentence
+ *  end always pauses), and the words inside a slide are spread by syllables. null if it can't tell. */
+export function pauseStarts(samples: Float32Array, sampleRate: number, segments: string[][]): number[] | null {
+  const { rms, loud } = loudness(samples, sampleRate);
+  const frames = rms.length;
+  if (frames < 50 || segments.length === 0 || !loud) return null;
   const quiet = loud * 0.08;
   let first = 0;
   while (first < frames && rms[first] <= quiet) first += 1;

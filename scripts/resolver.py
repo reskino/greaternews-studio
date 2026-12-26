@@ -31,7 +31,7 @@ from claude_client import ClaudeUnavailable, claude_research
 from groq_client import GroqUnavailable, groq_json, groq_research  # the fallback provider
 from faces import find_faces
 from local_server import open_server
-from speakable import heard_coverage, speakable, word_starts  # numbers spelled out + spoken-words check
+from speakable import heard_coverage, loudness, speakable, word_starts  # numbers spelled out + spoken-words check
 from kokoro_tts import DEFAULT_VOICE as DEFAULT_KOKORO_VOICE, VOICE_RE as KOKORO_VOICE_RE, kokoro_wav  # offline backup voice
 
 # Windows consoles default to cp1252, which can't print some characters.
@@ -306,24 +306,40 @@ def _groq_tts_cached(chunk, keys, model, voice):
     return wav
 
 
+LINE_PAUSE = 0.35   # seconds of silence between two spoken lines (with the air _spoken_part leaves: 0.45)
+
+
+def _spoken_part(pcm, rate, channels):
+    """16-bit audio from its first sound to its last, with 50 ms of air at both ends. Groq sends every line with
+    0.1-0.7 s of silence before it and 0.3-0.6 s after it, so videos began silent and stopped for 0.9 s on average
+    (up to 1.3) between two lines (owner, Dec 26: "let the audio start right from the start")."""
+    level, quiet = loudness(pcm, rate, channels)
+    heard = [f for f, value in enumerate(level) if value > quiet]
+    if not heard:
+        return pcm
+    step = rate // 100 * channels * 2   # bytes in 10 ms
+    return pcm[max(0, heard[0] - 5) * step:(heard[-1] + 6) * step]
+
+
 def groq_tts(text, key, model, voice):
     """Narration -> one WAV: voiced line by line (all Groq keys, rate-limit aware), each line checked
-    against its script, and joined."""
+    against its script, and joined with even pauses."""
     keys = [key] + [k for k in (load_secrets_dict().get("groq", {}).get("api_keys") or []) if k and k != key]
-    frames, params = [], None
+    lines, params = [], None
     for chunk in _tts_chunks(text):
         with wave.open(io.BytesIO(_groq_tts_cached(chunk, keys, model, voice))) as w:
             if params is None:
                 params = w.getparams()
-            frames.append(w.readframes(w.getnframes()))
-            frames.append(b"\x00" * int(params.framerate * params.sampwidth * params.nchannels * 0.12))  # small pause
+            pcm = w.readframes(w.getnframes())
+            lines.append(_spoken_part(pcm, params.framerate, params.nchannels) if params.sampwidth == 2 else pcm)
+    pause = b"\x00" * (int(params.framerate * LINE_PAUSE) * params.sampwidth * params.nchannels)
     out = io.BytesIO()
     with wave.open(out, "wb") as w:
         # Groq's WAV header declares an unknown ("streaming", 0xFFFFFFFF) length — copy the format only.
         w.setnchannels(params.nchannels)
         w.setsampwidth(params.sampwidth)
         w.setframerate(params.framerate)
-        w.writeframes(b"".join(frames))
+        w.writeframes(pause.join(lines))
     return out.getvalue()
 
 
