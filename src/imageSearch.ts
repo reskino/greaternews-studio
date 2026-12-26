@@ -717,10 +717,11 @@ export async function loadImageWithProxyFallback(url: string) {
 // photo of the entity), then Commons keyword matches. Returns the loaded image plus the
 // attribution line that must appear on the card.
 // Freely-licensed tier (Wikipedia lead image, Commons, Openverse). Safe to reuse, credit stamped.
-// A short, clean author for the credit line. Commons sometimes repeats the field ("Unknown authorUnknown
-// author") or has no real name; those are credited to Wikimedia Commons. A web address becomes its site name.
-export function cleanAuthor(raw: string): string {
-  let author = (raw ?? '').replace(/\s+/g, ' ').trim();
+// A clean author for a credit. Commons sometimes repeats the field ("Unknown authorUnknown author") or has no
+// real name; those are credited to Wikimedia Commons. A web address becomes its site name, and square brackets
+// around a name go (the editor took "[Olya Usova]" for text left over from a template, Dec 26).
+export function authorName(raw: string): string {
+  let author = (raw ?? '').replace(/\s+/g, ' ').trim().replace(/^\[([^[\]]+)\]$/, '$1').trim();
   const half = author.length / 2;
   if (author.length > 1 && author.length % 2 === 0 && author.slice(0, half) === author.slice(half)) {
     author = author.slice(0, half).trim();
@@ -729,27 +730,58 @@ export function cleanAuthor(raw: string): string {
   // Some Commons authors are a web address ("http://www.president.gov.ua/", Dec 2026): show the site.
   const site = author.match(/^(?:https?:\/\/|www\.)(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/?#]\S*)?$/i);
   if (site) author = site[1].toLowerCase();
+  return author.length > 70 ? `${author.slice(0, 69).replace(/[\s,;]+\S*$/, '')}…` : author;
+}
+
+// The same name, short enough for the small print on a card. The post's text gives it in full.
+export function cleanAuthor(raw: string): string {
+  const author = authorName(raw);
   return author.length > 24 ? `${author.slice(0, 23)}…` : author;
 }
 
-// The original address of a loaded photo, unwrapping image proxies (?url=...), so the same picture
-// fetched two ways still counts as the same picture.
+// The original address of a loaded photo, unwrapping image proxies (?url=...) and without the visit counters
+// Wikimedia adds (?utm_source=...), so the same picture fetched two ways still counts as the same picture.
 export function photoKey(src: string): string {
+  let address = src;
   try {
-    const parsed = new URL(src);
-    const inner = parsed.searchParams.get('url');
-    return (inner ? inner : src).replace(/^https?:\/\//, '').toLowerCase();
+    address = new URL(src).searchParams.get('url') || src;
   } catch {
-    return src.toLowerCase();
+    // A key already: no web address in front.
   }
+  return address.replace(/^https?:\/\//, '').replace(/[?&]utm_[^#]*/, '').toLowerCase();
 }
 
-type PhotoPick = { image: HTMLImageElement; credit: string; url: string };
+// `credit` goes on the card, `fullCredit` (the whole name) into the render report and the post's text.
+export type PhotoPick = { image: HTMLImageElement; title: string; credit: string; fullCredit: string; url: string };
 
 // GreaterNews is a commercial page that crops and overlays photos, so NonCommercial (NC) and
 // NoDerivatives (ND) licences are out — a CC BY-NC-ND World Bank photo reached a Dec 2026 video.
 export function usableLicense(license: string) {
   return !/\b(NC|ND)\b|non-?commercial|no-?deriv/i.test(license ?? '');
+}
+
+// The name alone: "Adama Barrow (current Gambian president) portrait" finds nothing, because a photo's title must have
+// every word that was searched for.
+export function plainSubject(query: string): string {
+  return query
+    .replace(/\([^)]*\)/g, ' ')
+    .split(',')[0]
+    .replace(/\b(portrait|headshot|photo|picture|performing|speaking|in action|football team|city skyline|skyline)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// A logo, flag, coat of arms or map instead of a photo: Commons keeps those as .svg, or names them so. They come
+// after every real photo (Dec 2026: 8 of 181 cards showed only one of these).
+export function isGraphic(url: string): boolean {
+  let name = url.split(/[?#]/)[0].split('/').pop() ?? '';
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    // A stray % in the name: read it as it is.
+  }
+  name = name.replace(/_/g, ' ');
+  return /\.svg$/i.test(name) || /\b(logo|wordmark|emblem|coat of arms|map|locator)\d*\b/i.test(name) || /^flag of .*\.(png|gif)$/i.test(name);
 }
 
 async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<PhotoPick | null> {
@@ -762,13 +794,20 @@ async function bestLicensedPhoto(query: string, exclude?: Set<string>): Promise<
   ]);
   const ok = (result: PromiseSettledResult<ImageResult[]>) => (result.status === 'fulfilled' ? result.value : []);
   const keyword = [...ok(commons), ...ok(openverse)].filter((result) => titleMatchesQuery(result.title, query));
-  const licensed = dedupeResults([...ok(wiki), ...keyword])
+  const usable = dedupeResults([...ok(wiki), ...keyword])
     .filter((result) => !exclude?.has(photoKey(result.fullUrl)))
     .filter((result) => usableLicense(result.license));
+  const licensed = [...usable.filter((result) => !isGraphic(result.fullUrl)), ...usable.filter((result) => isGraphic(result.fullUrl))];
   for (const candidate of licensed.slice(0, 5)) {
     try {
       const image = await loadImageWithProxyFallback(candidate.fullUrl);
-      return { image, credit: `Photo: ${cleanAuthor(candidate.author)} (${candidate.license})`, url: candidate.fullUrl };
+      return {
+        image,
+        title: candidate.title,
+        credit: `Photo: ${cleanAuthor(candidate.author)} (${candidate.license})`,
+        fullCredit: `Photo: ${authorName(candidate.author)} (${candidate.license})`,
+        url: candidate.fullUrl,
+      };
     } catch {
       // Try the next candidate.
     }
@@ -785,7 +824,8 @@ async function bestWebPhoto(query: string, exclude?: Set<string>): Promise<Photo
     for (const candidate of broad.slice(0, 5)) {
       try {
         const image = await loadImageWithProxyFallback(candidate.fullUrl);
-        return { image, credit: `Photo: via ${candidate.author || 'web'}`, url: candidate.fullUrl };
+        const credit = `Photo: via ${candidate.author || 'web'}`;
+        return { image, title: candidate.title, credit, fullCredit: credit, url: candidate.fullUrl };
       } catch {
         // Try the next candidate.
       }
@@ -798,9 +838,13 @@ async function bestWebPhoto(query: string, exclude?: Set<string>): Promise<Photo
 
 // Best photo for a query. Default prefers licensed sources then web (safest — used for auto-posting
 // in the pipeline). `broadFirst` prefers Google Images relevance then licensed — for the studio,
-// where a human reviews and swaps before exporting.
+// where a human reviews and swaps before exporting. `licensedOnly` never looks on the web.
 // `exclude` holds photoKey()s already used (e.g. by earlier beats of the same video) to skip.
-export async function findBestPhoto(query: string, opts: { broadFirst?: boolean; exclude?: Set<string> } = {}): Promise<PhotoPick | null> {
+export async function findBestPhoto(
+  query: string,
+  opts: { broadFirst?: boolean; licensedOnly?: boolean; exclude?: Set<string> } = {},
+): Promise<PhotoPick | null> {
+  if (opts.licensedOnly) return bestLicensedPhoto(query, opts.exclude);
   if (opts.broadFirst) {
     return (await bestWebPhoto(query, opts.exclude)) ?? (await bestLicensedPhoto(query, opts.exclude));
   }

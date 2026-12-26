@@ -859,14 +859,20 @@ def review(label, *, fix=True, ai=True, dry_run=False, include_done=False, log=p
                     suggest_photo_subjects(card, "the editor said the photo is wrong", log)[0]
                 card["supervisor"] = {"replacedPhoto": {k: card.get(k) for k in ("photoUrl", "articleUrl", "photoQuery")},
                                       "reason": "; ".join(verdicts[slug].get("problems", []))[:300]}
-                card["photoUrl"], card["articleUrl"] = None, None
-                card["photoQuery"], card["photoFallbacks"] = subjects[0], subjects[1:]
-                # A stock main photo (the renderer's last try) is never picked again for this card.
                 shown = (_load_json(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), {}).get("photo") or {})
+                card["photoUrl"] = None
+                ours = shown.get("source") in ("search", "fallback")
+                if not ours:   # when it was ours that was wrong, the outlet's own photo is still to try
+                    card["articleUrl"] = None
+                card["photoQuery"], card["photoFallbacks"] = subjects[0], subjects[1:]
+                # The rejected photo never comes back for this card, whatever the new search words are.
+                key = ""
                 if shown.get("source") == "stock" and shown.get("id"):
-                    rejected = card.setdefault("rejectedPictures", [])
-                    if f"pxp:{shown['id']}" not in rejected:
-                        rejected.append(f"pxp:{shown['id']}")
+                    key = f"pxp:{shown['id']}"
+                elif (ours or shown.get("source") == "justice") and shown.get("url"):   # as photoKey in src/imageSearch.ts writes it
+                    key = "photo:" + re.sub(r"[?&]utm_[^#]*", "", re.sub(r"^https?://", "", shown["url"])).lower()
+                if key and key not in card.setdefault("rejectedPictures", []):
+                    card["rejectedPictures"].append(key)
                 summary["repaired"].append(f"{card.get('headline', slug)[:60]}: wrong photo replaced (new subjects: {', '.join(subjects[:3])})")
             for slug in wrong:
                 pin_slides(label, cards[slug])

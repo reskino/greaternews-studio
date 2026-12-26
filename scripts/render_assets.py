@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -22,16 +21,11 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import date
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler
 
+from local_server import free_port, open_server
 from loudness import level
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def kill_port_holders(*ports):
@@ -118,6 +112,26 @@ def article_image(url):
     return None
 
 
+def recent_photos(days=14):
+    """The main photos on the cards of the last two weeks, except the cards drawn now: the page takes another
+    one when it can. Our own search finds the same portrait of a person every time."""
+    since = (date.today() - timedelta(days=days)).isoformat()
+    drawn = {c.get("slug") for c in json.load(open(spec_path, encoding="utf-8")).get("cards", [])}
+    drawn = drawn & ONLY if ONLY else drawn
+    found = []
+    for path in glob.glob(os.path.join(content_dir, "20*", "assets", "*.render.json")):
+        label = os.path.basename(os.path.dirname(os.path.dirname(path)))
+        if label[:10] < since or "test" in label or (label == run_date and os.path.basename(path)[:-12] in drawn):
+            continue
+        try:
+            url = (json.load(open(path, encoding="utf-8")).get("photo") or {}).get("url")
+        except (OSError, ValueError):
+            continue
+        if url and url not in found:
+            found.append(url)
+    return found
+
+
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -132,11 +146,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/cards.json":
-            body = open(spec_path, "rb").read()
+            spec = json.load(open(spec_path, encoding="utf-8"))
             if ONLY:   # repair pass: just the cards the supervisor sent back
-                spec = json.loads(body)
                 spec["cards"] = [c for c in spec.get("cards", []) if c.get("slug") in ONLY]
-                body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
+            spec["recentPhotos"] = recent_photos()
+            body = json.dumps(spec, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self._cors()
             self.send_header("Content-Type", "application/json")
@@ -245,8 +259,9 @@ def wait_for(url, seconds):
 
 
 kill_port_holders(RECEIVER_PORT, APP_PORT)
+RECEIVER_PORT, APP_PORT = free_port(RECEIVER_PORT), free_port(APP_PORT)   # another one when it's taken
 
-server = ThreadingHTTPServer(("127.0.0.1", RECEIVER_PORT), Handler)
+server = open_server(RECEIVER_PORT, Handler, wait=60)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 print(f"Receiver on :{RECEIVER_PORT}, assets -> {out_dir}")
 
@@ -310,7 +325,7 @@ try:
             "--disable-features=IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
             f"--remote-debugging-port={free_port()}",
             f"--user-data-dir={profile_dir}",
-            f"http://localhost:{APP_PORT}/render.html",
+            f"http://localhost:{APP_PORT}/render.html?receiver={RECEIVER_PORT}",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

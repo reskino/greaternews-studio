@@ -1,3 +1,5 @@
+import { cutFor } from './faceCrop';
+
 export type CardFormat = 'portrait' | 'square' | 'story';
 export type CardTemplate = 'headline' | 'quote' | 'update' | 'stat' | 'recap' | 'post';
 export type ChipLabel = 'UPDATE' | 'DEVELOPING' | 'BREAKING';
@@ -45,7 +47,7 @@ export type CardOptions = {
   // the text already fills its zone. Bounded so the layout stays valid at the extremes.
   headlineShift?: number;
   // false = leave out the corner badge and the GREATERNEWS strip. Videos carry ONE logo of their
-  // own (a fixed top-centre mark, see videoScenes.ts), so the hero card drops its marks there.
+  // own (a fixed mark in the top right corner, see videoScenes.ts), so the hero card drops its marks there.
   brandMarks?: boolean;
   // Key points: 2-3 short captions ("[THE FUND] Paid into the Ghana Sports Fund", label optional)
   // shown under the text only where the lower part of the card would otherwise be empty.
@@ -106,6 +108,20 @@ export const formatSizes: Record<CardFormat, { width: number; height: number; la
 // top bar cover roughly the top 14% (Meta's Reels safe-zone guidance), so a badge in the corner
 // sat under the camera cut-out. Keep top-anchored brand marks below this line on tall frames.
 export const STORY_SAFE_TOP = 0.145;
+
+/** Where the logo stands on every card and video: the top right corner (in the middle of a video it stood on
+ *  people's faces; owner, Dec 26). On a tall (9:16) frame that is below the notch, and a little further in,
+ *  because phones taller than 9:16 cut about 6% off each side. deep_dive_build.py brand_header matches it. */
+export function logoRect(width: number, height: number) {
+  const tall = height / width > 1.5;
+  const size = Math.round(width * (tall ? 0.1 : 0.085));
+  return {
+    x: Math.round(width * (tall ? 0.915 : 0.945)) - size,
+    y: tall ? Math.round(height * STORY_SAFE_TOP) : Math.round(width * 0.055),
+    w: size,
+    h: size,
+  };
+}
 
 export const templateMeta: Record<CardTemplate, { label: string; note: string }> = {
   headline: { label: 'Headline', note: 'The main story card — photo plus bold headline.' },
@@ -424,16 +440,23 @@ function tracePill(ctx: CanvasRenderingContext2D, x: number, y: number, width: n
   ctx.closePath();
 }
 
-function drawPhotoCover(ctx: CanvasRenderingContext2D, photo: HTMLImageElement, width: number, height: number, view?: PhotoView) {
+/** Where a photo that is too tall for its place is cut (0 keeps its top edge). Faces are near the top, and nearer the
+ *  more upright the photo: at 0.3 for all, a third of the portraits lost the top of the head (Dec 2026). */
+export function topAnchor(width: number, height: number): number {
+  const upright = height / width;
+  return upright >= 1.45 ? 0.1 : upright >= 1.2 ? 0.2 : 0.3;
+}
+
+/** `clear`: the part of the height above the text (a face is kept out of the rest). */
+function drawPhotoCover(ctx: CanvasRenderingContext2D, photo: HTMLImageElement, width: number, height: number, view?: PhotoView, clear = 1) {
   const source = view ?? { source: photo, width: photo.width, height: photo.height, zoom: 1 };
   const scale = Math.max(width / source.width, height / source.height) * source.zoom;
   const drawnWidth = source.width * scale;
   const drawnHeight = source.height * scale;
-  const x = (width - drawnWidth) / 2;
-  // Anchor toward the top of the photo, where faces usually are.
-  const y = (height - drawnHeight) * (view?.anchorY ?? 0.3);
+  const cut = cutFor(source.source, { w: source.width, h: source.height }, { w: width, h: height }, source.zoom,
+    { x: 0.5, y: view?.anchorY ?? topAnchor(source.width, source.height) }, clear);
 
-  ctx.drawImage(source.source, x, y, drawnWidth, drawnHeight);
+  ctx.drawImage(source.source, (width - drawnWidth) * cut.x, (height - drawnHeight) * cut.y, drawnWidth, drawnHeight);
 }
 
 function drawPlaceholder(ctx: CanvasRenderingContext2D, width: number, height: number) {
@@ -498,7 +521,9 @@ function drawBase(ctx: CanvasCtx, width: number, height: number, photoHeight: nu
   pctx.rect(0, 0, width, photoHeight);
   pctx.clip();
   if (options.photo) {
-    drawPhotoCover(pctx, options.photo, width, photoHeight, options.photoView);
+    // Where the photo starts to fade out; on a video's opening card the live caption stands a little higher.
+    const clear = Math.min(style === 'band' ? 1 : immersive ? 0.75 : 0.82, options.photoView ? 0.7 : 1);
+    drawPhotoCover(pctx, options.photo, width, photoHeight, options.photoView, clear);
   } else {
     drawPlaceholder(pctx, width, photoHeight);
   }
@@ -535,13 +560,9 @@ function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
   if (options.brandMarks === false) {
     return;
   }
-  const badgeSize = Math.round(width * 0.085);
-  const badgeX = width - Math.round(width * 0.055) - badgeSize;
-  const badgeMargin = options.format === 'story'
-    ? Math.round(formatSizes.story.height * STORY_SAFE_TOP)
-    : Math.round(width * 0.055);
+  const { x: badgeX, y: badgeTop, w: badgeSize } = logoRect(width, formatSizes[options.format].height);
 
-  tracePill(ctx, badgeX, badgeMargin, badgeSize, badgeSize, Math.round(badgeSize * 0.22));
+  tracePill(ctx, badgeX, badgeTop, badgeSize, badgeSize, Math.round(badgeSize * 0.22));
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
   ctx.lineWidth = Math.max(3, Math.round(width * 0.004));
   ctx.stroke();
@@ -557,7 +578,7 @@ function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
     ctx.drawImage(
       options.logo,
       badgeX + (badgeSize - drawnWidth) / 2,
-      badgeMargin + (badgeSize - drawnHeight) / 2,
+      badgeTop + (badgeSize - drawnHeight) / 2,
       drawnWidth,
       drawnHeight,
     );
@@ -566,7 +587,7 @@ function drawLogoBadge(ctx: CanvasCtx, width: number, options: CardOptions) {
     ctx.font = `800 ${Math.round(badgeSize * 0.42)}px ${FONT_STACK}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('GN', badgeX + badgeSize / 2, badgeMargin + badgeSize / 2 + badgeSize * 0.03);
+    ctx.fillText('GN', badgeX + badgeSize / 2, badgeTop + badgeSize / 2 + badgeSize * 0.03);
   }
 }
 

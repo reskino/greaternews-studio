@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { logoRect, topAnchor } from '../cardEngine';
 import type { CardOptions } from '../cardEngine';
 import { openerCut, openerView, shareOpenerClip } from '../videoScenes';
 import type { BeatClip, VideoScene } from '../videoScenes';
@@ -8,6 +9,22 @@ const clip = (src: string, duration: number, start = 0, videoWidth = 1920) =>
   ({ video: { src, currentSrc: src, duration, videoWidth, videoHeight: 1080 } as HTMLVideoElement, label: '', start, real: true }) as BeatClip;
 const options = { photo } as CardOptions;
 const scene = (extra: Partial<VideoScene>) => ({ durationMs: 5000, kind: 'beat', ...extra }) as VideoScene;
+
+describe('the logo on cards and videos', () => {
+  it('stands in the top right corner, off the faces', () => {
+    for (const [width, height] of [[1080, 1920], [1080, 1350], [1080, 1080]]) {
+      const logo = logoRect(width, height);
+      expect(logo.x).toBeGreaterThan(width * 0.75);
+      expect(logo.x + logo.w).toBeLessThan(width * 0.95);
+    }
+  });
+
+  it('stays inside what a phone shows of a full-screen video', () => {
+    const logo = logoRect(1080, 1920);
+    expect(logo.x + logo.w).toBeLessThanOrEqual(1080 * 0.92);   // a phone cuts about 6% off each side
+    expect(logo.y).toBeGreaterThan(1920 * 0.12);                // below the camera and Facebook's top bar
+  });
+});
 
 describe('the opening card moves', () => {
   it('changes its picture around halfway, and never in a very short opener', () => {
@@ -23,7 +40,17 @@ describe('the opening card moves', () => {
     expect(at(700)).toBeLessThan(1.02);
     expect(at(2400)).toBeGreaterThan(at(700));
     expect(at(2500) - at(2499)).toBeGreaterThan(0.25);
-    expect(openerView({ options, clip: null }, 2500, 5000)!.anchorY).toBe(0.2);
+    expect(openerView({ options, clip: null }, 2500, 5000)!.anchorY).toBeCloseTo(0.2);
+  });
+
+  it('keeps the head of an upright portrait in the frame', () => {
+    // Mohammed Kudus, 960 x 2301: at 0.3 the card showed a player without a head.
+    expect(topAnchor(960, 2301)).toBe(0.1);
+    expect(topAnchor(960, 1440)).toBe(0.1);
+    expect(topAnchor(960, 1280)).toBe(0.2);
+    expect(topAnchor(1200, 800)).toBe(0.3);
+    const portrait = { photo: { width: 960, height: 1440 } } as CardOptions;
+    expect(openerView({ options: portrait, clip: null }, 2500, 5000)!.anchorY).toBeLessThan(0.1);
   });
 
   it('cuts to the story footage when there is some, once it has loaded', () => {

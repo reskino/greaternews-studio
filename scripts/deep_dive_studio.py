@@ -27,13 +27,14 @@ import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import requests
 
 from claude_client import MODEL as CLAUDE_MODEL, ClaudeUnavailable, claude_json
 from claude_client import api_key as claude_api_key
 from claude_client import claude_research, last_json_block, run_claude_cli
+from local_server import open_server
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DD = os.path.join(ROOT, "content", "deep-dive")
@@ -552,7 +553,4 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print(f"GreaterNews Deep Dive Studio -> http://localhost:{PORT}")
-    # Windows lets a second copy bind the same port (SO_REUSEADDR) and then requests land on the
-    # OLD copy's code — refuse to start twice instead (2026-11-26: a stale resolver served old TTS).
-    ThreadingHTTPServer.allow_reuse_address = False
-    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+    open_server(PORT, H).serve_forever()

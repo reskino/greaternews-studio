@@ -4,16 +4,18 @@
 import type { BeatLayout, CaptionLook, CardFormat, CardOptions, CardStyle, CardTemplate, ChipLabel } from './cardEngine';
 import { drawCard, formatSizes, pointsFromScenes, rotationFor } from './cardEngine';
 import { fetchArticleImage } from './article';
-import { extractEntities, findBestPhoto, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey } from './imageSearch';
+import { extractEntities, findBestPhoto, isGraphic, loadImage, loadImageWithProxyFallback, neutralJusticeQuery, photoKey, plainSubject, type PhotoPick } from './imageSearch';
 import { exportCardVideo, videoExportSupported } from './videoExport';
 import type { VideoSound } from './videoExport';
 import { findBestClip, loadClipVideo } from './newsClips';
 import { isBeatClip } from './videoScenes';
 import { trackForMood } from './music';
 import type { MusicTrack } from './music';
+import { rememberFaces } from './faceCrop';
 import { planBeats, type BeatClip, type BeatMedia } from './videoScenes';
 
-const SERVER = 'http://localhost:5198';
+// render_assets.py gives its port in the page's address: another program may hold the usual one for a moment.
+const SERVER = `http://localhost:${new URLSearchParams(window.location.search).get('receiver') ?? '5198'}`;
 
 // Stock b-roll for a video slide, via the PC voice helper (it downloads from Pexels once and serves the
 // file with CORS + byte ranges, so the canvas stays clean and the clip can seek).
@@ -75,13 +77,35 @@ async function slideSubjects(story: string, line: string, avoid: string[], names
 
 // A model looks at a named subject's photo (or a clip's poster frame) before it goes on a slide: the right
 // subject can still be the wrong picture for the line. No answer from the helper = not refused.
-async function looksRight(url: string, query: string, line: string, story: string): Promise<boolean> {
+// `main`: the card's one main photo, with what the library calls it. `outletWaits`: the outlet's own photo is there
+// too, so only a clear yes counts: a skyline, an office building or a logo standing in for the story is turned down.
+async function looksRight(url: string, query: string, line: string, story: string, main?: { title: string; outletWaits: boolean }): Promise<boolean> {
+  const strict = main?.outletWaits === true;
   const request = `${HELPER}/looknamed?url=${encodeURIComponent(url)}&q=${encodeURIComponent(query)}` +
-    `&line=${encodeURIComponent(line.slice(0, 400))}&story=${encodeURIComponent(story.slice(0, 200))}`;
+    `&line=${encodeURIComponent(line.slice(0, 400))}&story=${encodeURIComponent(story.slice(0, 200))}` +
+    (main ? `&title=${encodeURIComponent(main.title || query)}${strict ? '&strict=1' : ''}` : '');
   const response = await fetch(request, { signal: AbortSignal.timeout(90_000) }).catch(() => null);
-  if (!response?.ok) return true;
+  if (!response?.ok) return !strict;
   const data = (await response.json().catch(() => ({}))) as { ok?: boolean };
-  return data.ok !== false;
+  return strict ? data.ok === true : data.ok !== false;
+}
+
+// Where the faces are in a photo, so the card and the slides don't cut through one (faceCrop.ts). Without an answer
+// the usual cut stays.
+async function noteFaces(photo: HTMLImageElement) {
+  try {
+    const scale = Math.min(1, 640 / Math.max(photo.naturalWidth, photo.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(photo.naturalWidth * scale);
+    canvas.height = Math.round(photo.naturalHeight * scale);
+    canvas.getContext('2d')?.drawImage(photo, 0, 0, canvas.width, canvas.height);
+    const picture = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.85));
+    if (!picture) return;
+    const response = await fetch(`${HELPER}/faces`, { method: 'POST', body: picture, signal: AbortSignal.timeout(20_000) });
+    if (response.ok) rememberFaces(photo, ((await response.json()) as { faces?: number[][] }).faces ?? []);
+  } catch {
+    // The usual cut.
+  }
 }
 
 // The owner's own footage (footage/ on the PC, named for what it shows): real video of the story,
@@ -184,6 +208,7 @@ type CardSpec = {
 type RenderSpec = {
   date: string;
   cards: CardSpec[];
+  recentPhotos?: string[]; // the main photos of the last two weeks' other cards (render_assets.py)
 };
 
 // Headless batch rendering: no network request may hang forever. Any fetch without its own signal
@@ -318,10 +343,53 @@ async function run() {
       log('Logo not found — using monogram fallback');
     }
 
+    // Our search finds the same portrait of a person every time, so a photo another card showed in the last two
+    // weeks only comes back when there is nothing else (a London court stood on 16 cards in Dec 2026).
+    const recent = new Set((spec.recentPhotos ?? []).map(photoKey));
+
     for (const [cardIndex, card] of spec.cards.entries()) {
+      // Photos the supervisor's editor rejected for this card never come back.
+      const never = (card.rejectedPictures ?? []).filter((key) => key.startsWith('photo:')).map((key) => key.slice(6));
+      const search = (query: string, exclude: Iterable<string>, licensedOnly = false) =>
+        withTimeout(findBestPhoto(query, { exclude: new Set(exclude), licensedOnly }), 45_000).catch(() => null);
+      const findFresh = async (query: string) => {
+        const subjects = new Set([query, plainSubject(query) || query]);
+        for (const exclude of recent.size ? [[...recent, ...never], never] : [never]) {
+          for (const subject of subjects) {
+            const found = await search(subject, exclude);
+            if (found) return found;
+          }
+        }
+        return null;
+      };
       let photo: HTMLImageElement | null = null;
       let photoCredit = '';
       const report: RenderReport = { slug: card.slug, photo: { source: 'none', credit: '' }, beats: [], files: [], errors: [] };
+
+      type Found = { pick: PhotoPick; source: 'justice' | 'search' | 'fallback'; query: string };
+      const suits = ({ pick, query }: Found, outletWaits = false) =>
+        looksRight(pick.url, query, card.subline || card.attribution || '', card.headline ?? '', { title: pick.title, outletWaits });
+      const usePhoto = ({ pick, source, query }: Found) => {
+        photo = pick.image;
+        photoCredit = pick.credit;
+        report.photo = { source, query, credit: pick.fullCredit, url: pick.url };
+      };
+      // A library photo goes on the card when it suits the story. A logo, flag or map, and one that was turned down,
+      // are kept for when nothing better turns up (Dec 2026: a church in Queens, New York, for the Black Queens).
+      const spare: { graphic?: Found; refused?: Found } = {};
+      const consider = async (found: Found) => {
+        never.push(photoKey(found.pick.url));   // asked about once: the next search finds another one
+        if (isGraphic(found.pick.url)) {
+          spare.graphic ??= found;
+          log(`${card.slug}: only a logo, flag or map for "${found.query}" — looking for a photo`);
+        } else if (await suits(found)) {
+          usePhoto(found);
+          log(`${card.slug}: photo via ${found.source === 'fallback' ? 'fallback ' : ''}"${found.query}" — ${found.pick.credit}`, 'ok');
+        } else {
+          spare.refused ??= found;
+          log(`${card.slug}: the photo for "${found.query}" doesn't suit the story — looking for another`);
+        }
+      };
 
       if (card.photoUrl) {
         try {
@@ -336,16 +404,30 @@ async function run() {
       // the people involved — overrides articleUrl/photoQuery unless an explicit photoUrl was given.
       const justiceQuery = neutralJusticeQuery(card.headline ?? '');
       if (!photo && justiceQuery) {
-        const best = await withTimeout(findBestPhoto(justiceQuery), 45_000).catch(() => null);
-        if (best) {
-          photo = best.image;
-          photoCredit = best.credit;
-          report.photo = { source: 'justice', query: justiceQuery, credit: best.credit, url: best.url };
-          log(`${card.slug}: sensitive story — neutral justice image (${best.credit})`, 'ok');
+        const best = await findFresh(justiceQuery);
+        const found: Found | null = best && { pick: best, source: 'justice', query: justiceQuery };
+        if (found && !isGraphic(found.pick.url) && (await suits(found))) {   // a London court is no picture of a road crash
+          usePhoto(found);
+          log(`${card.slug}: sensitive story — neutral justice image (${found.pick.credit})`, 'ok');
         }
       }
 
-      // Source-article image (outlet's own photo, credited to the outlet).
+      // Our own licensed photo when it really shows the story; the outlet's photo helps out when we have none
+      // (owner, Dec 26). Of 22 Ghana stories ours was as good for 6: for the others it was a building or a logo.
+      let standIn: PhotoPick | null = null;
+      if (!photo && card.articleUrl && card.photoQuery) {
+        const best = await search(card.photoQuery, [...recent, ...never], true);
+        const ours: Found | null = best && { pick: best, source: 'search', query: card.photoQuery };
+        if (ours && !isGraphic(ours.pick.url) && (await suits(ours, true))) {
+          usePhoto(ours);
+          log(`${card.slug}: our own photo "${card.photoQuery}" shows the story — ${ours.pick.credit}`, 'ok');
+        } else if (ours) {
+          standIn = ours.pick;
+          log(`${card.slug}: our photo for "${card.photoQuery}" only stands in for the story — trying the outlet's`);
+        }
+      }
+
+      // Source-article image (outlet's own photo, credited to the outlet on the card and in the post's sources).
       if (!photo && card.articleUrl) {
         try {
           const ogImage = await articleImageUrl(card.articleUrl);
@@ -365,15 +447,11 @@ async function run() {
 
       // Licensed auto-photo fallback: Wikipedia/Commons first, credit stamped on the card.
       if (!photo && card.photoQuery) {
-        const best = await withTimeout(findBestPhoto(card.photoQuery), 45_000).catch(() => null);
-        if (best) {
-          photo = best.image;
-          photoCredit = best.credit;
-          report.photo = { source: 'search', query: card.photoQuery, credit: best.credit, url: best.url };
-          log(`${card.slug}: photo via "${card.photoQuery}" — ${best.credit}`, 'ok');
-        } else {
-          log(`${card.slug}: no licensed photo found for "${card.photoQuery}" — trying other subjects`, 'err');
-        }
+        const best = standIn ?? (await findFresh(card.photoQuery));
+        if (best) await consider({ pick: best, source: 'search', query: card.photoQuery });
+        else log(`${card.slug}: no licensed photo found for "${card.photoQuery}" — trying other subjects`, 'err');
+        const second = best && !photo ? await findFresh(card.photoQuery) : null;   // another one of the same person or place
+        if (second) await consider({ pick: second, source: 'search', query: card.photoQuery });
       }
 
       // Never settle for the placeholder while there are other subjects to try: the supervisor's
@@ -389,14 +467,9 @@ async function run() {
           return true;
         });
         for (const query of extra.slice(0, 5)) {
-          const best = await withTimeout(findBestPhoto(query), 45_000).catch(() => null);
-          if (best) {
-            photo = best.image;
-            photoCredit = best.credit;
-            report.photo = { source: 'fallback', query, credit: best.credit, url: best.url };
-            log(`${card.slug}: photo via fallback "${query}" — ${best.credit}`, 'ok');
-            break;
-          }
+          const best = await findFresh(query);
+          if (best) await consider({ pick: best, source: 'fallback', query });
+          if (photo) break;
         }
         // Last try before the placeholder (owner, Dec 24: "every card should at least have a good
         // corresponding image"): a generic stock photo of what the story is about, looked at by a model
@@ -437,10 +510,17 @@ async function run() {
             await tryStock(fresh.slice(0, 2));
           }
         }
+        const last = spare.graphic ?? spare.refused;   // the supervisor's editor still looks at it
+        if (!photo && last) {
+          usePhoto(last);
+          log(`${card.slug}: nothing better than ${last === spare.graphic ? 'the logo, flag or map' : 'the photo that was turned down'} for "${last.query}"`);
+        }
         if (!photo) {
           log(`${card.slug}: NO PHOTO — placeholder used (the supervisor will hold or repair this card)`, 'err');
         }
       }
+      if (report.photo.url) recent.add(photoKey(report.photo.url));   // the next card gets another one
+      if (photo) await noteFaces(photo);
 
       const options: CardOptions = {
         template: card.template ?? 'headline',
@@ -568,7 +648,7 @@ async function run() {
               continue;
             }
             beatPhotos[index] = best.image;
-            report.beats[index] = { query, kind: 'photo', url: best.url, credit: best.credit, key: `photo:${photoKey(best.url)}` };
+            report.beats[index] = { query, kind: 'photo', url: best.url, credit: best.fullCredit, key: `photo:${photoKey(best.url)}` };
             log(`${card.slug}: slide ${index + 1} photo "${query}" — ${best.credit}`, 'ok');
             return true;
           }
@@ -629,6 +709,7 @@ async function run() {
           if (plan.kind === 'main') report.beats[index] = { query: '', kind: 'main' };
           else if (plan.kind === 'reuse') report.beats[index] = { query: '', kind: 'reuse', effect: plan.reuse.reuse };
         });
+        await Promise.all(beatPhotos.map((media) => (media && !isBeatClip(media) ? noteFaces(media as HTMLImageElement) : null)));
         const reused = report.beats.filter((entry) => entry.kind === 'reuse').length;
         if (reused) log(`${card.slug}: ${reused} slide(s) show the story's pictures again with an effect (split, zoom or pan)`, 'ok');
         // Real footage of the story plays in the opening card too (its second half), not only on its slide.

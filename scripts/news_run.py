@@ -168,7 +168,8 @@ def port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py", "deep_dive_build.py", "kokoro_tts.py")  # resolver imports deep_dive_build for b-roll
+HELPER_CODE = ("resolver.py", "speakable.py", "groq_client.py", "claude_client.py", "deep_dive_build.py", "kokoro_tts.py",
+               "local_server.py", "faces.py")  # resolver imports deep_dive_build for b-roll
 
 
 def refresh_helper():
@@ -286,26 +287,62 @@ def footage_credits(label, it):
 
 
 
+# The outlets whose own photo a card may show, as our source lines write them, by the main part of the address.
+OUTLET_NAMES = {
+    "3news": "3News", "adomonline": "Adom Online", "asaaseradio": "Asaase Radio", "bog": "Bank of Ghana",
+    "citifmonline": "Citi FM", "citinewsroom": "Citi Newsroom", "dailyguidenetwork": "Daily Guide",
+    "gbcghanaonline": "GBC", "ghanafa": "Ghana Football Association", "ghanaiantimes": "Ghanaian Times",
+    "ghanasoccernet": "GhanaSoccernet", "ghanaweb": "GhanaWeb", "gna": "Ghana News Agency",
+    "graphic": "Graphic Online", "modernghana": "Modern Ghana", "myjoyonline": "MyJoyOnline",
+    "newsghana": "News Ghana", "peacefmonline": "Peace FM", "presidency": "The Presidency", "pulse": "Pulse Ghana",
+    "rainbowradioonline": "Rainbow Radio", "starrfm": "Starr FM", "thebftonline": "B&FT",
+    "thehighstreetjournal": "The High Street Journal", "yen": "YEN",
+}
+
+
+def outlet_name(host, text=""):
+    """An outlet's name for its web address, never the address itself (Facebook would make a link of it): ours, else
+    the one the post's source line uses, else the address without its endings."""
+    parts = [p for p in host.lower().split(".") if p not in ("www", "com", "org", "net", "co", "gov", "gh")] or [host]
+    for p in parts:
+        if p in OUTLET_NAMES:
+            return OUTLET_NAMES[p]
+    plain = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+    for line in text.split("\n"):
+        if line.strip().startswith("(Source"):
+            for name in re.split(r"\s*[/,;|]\s*", line.strip("() ").split(":", 1)[-1]):
+                if len(plain(name)) > 2 and any(plain(p).startswith(plain(name)) or plain(name) == plain(p) + "online" for p in parts):
+                    return name.strip()
+    return max(parts, key=len).capitalize()
+
+
 def photo_credits(label, it):
-    """Credits for the licensed photos on this item's video slides ("Photo: Author (CC BY-SA 4.0)" in the
-    render report): CC BY and BY-SA ask for one. Pexels and public-domain photos need none, and the main
-    photo's credit is printed on the card itself."""
-    slug = os.path.basename(it.get("video") or "").rsplit("_9x16", 1)[0]
+    """Whose photos this post shows, for the lines under its sources. An outlet whose own photo we used is always
+    named (owner, Dec 26: "we can equally add them to our sources"). A video also names its licensed photos
+    ("Photo: Author (CC BY-SA 4.0)" in the render report), as CC BY and BY-SA ask; a picture post has that credit
+    on the card. Pexels and public-domain photos need none."""
+    slug = re.sub(r"_(9x16|4x5)\.\w+$", "", os.path.basename(it.get("video") or it.get("image") or ""))
     try:
         report = json.load(open(os.path.join(CONTENT, label, "assets", f"{slug}.render.json"), encoding="utf-8"))
     except (OSError, ValueError):
         return []
+    shown = [report.get("photo") or {}]
+    if it.get("video"):
+        shown += [b for b in report.get("beats", []) if b.get("kind") == "photo"]
     out = []
-    for beat in report.get("beats", []):
-        if beat.get("kind") != "photo":
+    for photo in shown:
+        credit = str(photo.get("credit") or "")
+        via = re.match(r"Photo:\s*via\s+(\S+)\s*$", credit)
+        m = re.match(r"Photo:\s*(.+?)\s*\(([^()]+)\)\s*$", credit)
+        if via:
+            line = outlet_name(via.group(1), it.get("text") or "")
+        elif m and it.get("video"):
+            by, lic = m.group(1).strip(), m.group(2).strip()
+            if not lic or lic.lower() in NO_CREDIT_NEEDED or lic.lower().startswith(("pd", "cc0", "public domain")):
+                continue
+            line = f"{by} ({lic})"
+        else:   # "Pexels", or no licence named
             continue
-        m = re.match(r"Photo:\s*(.+?)\s*\(([^()]+)\)\s*$", str(beat.get("credit") or ""))
-        if not m:   # "Pexels", or no licence named
-            continue
-        by, lic = m.group(1).strip(), m.group(2).strip()
-        if not lic or lic.lower() in NO_CREDIT_NEEDED or lic.lower().startswith(("pd", "cc0", "public domain")):
-            continue
-        line = f"{by} ({lic})"
         if line not in out:
             out.append(line)
     return out
@@ -379,7 +416,8 @@ def calm_headlines(label):
 
 
 def add_footage_credits(label, notes):
-    """Write the footage credits a licence requires into each pending Facebook post, under its sources."""
+    """Write the credits into each pending Facebook post, under its sources: the footage, photos and music a licence
+    asks us to credit, and the outlet whose photo is on the card."""
     p = os.path.join(CONTENT, f"queue_{label}.json")
     try:
         queue = json.load(open(p, encoding="utf-8"))
@@ -387,11 +425,12 @@ def add_footage_credits(label, notes):
         return
     changed = False
     for it in queue.get("items", []):
-        if it.get("platform") != "facebook" or it.get("status", "pending") != "pending" or not it.get("video"):
+        if it.get("platform") != "facebook" or it.get("status", "pending") != "pending":
             continue
+        video = bool(it.get("video"))   # a picture post shows no footage and has no music, only the card's photo
         text = it.get("text") or ""
         add = []
-        credits = footage_credits(label, it)
+        credits = footage_credits(label, it) if video else []
         footage_line = "🎥 Footage: " + "; ".join(credits) if credits else ""
         old_lines = [ln for ln in text.split("\n") if ln.startswith("🎥 Footage:")]
         if old_lines and old_lines != [footage_line]:   # re-rendered since: credit what the video shows now
@@ -401,17 +440,15 @@ def add_footage_credits(label, notes):
         if footage_line and "🎥 Footage:" not in text:
             add.append(footage_line)
         photos = photo_credits(label, it)
-        # "in the video": the card credits its own photo on the image (the editor read a bare "Photos:" line
-        # as contradicting the card's credit, Dec 25).
-        photos_line = "📷 Photos in the video: " + "; ".join(photos) if photos else ""
-        old_photos = [ln for ln in text.split("\n") if ln.startswith("📷 Photos")]
-        if old_photos and old_photos != [photos_line]:   # re-rendered since: credit what the slides show now
-            text = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📷 Photos"))
+        photos_line = ("📷 Photos in the video: " if video else "📷 Photo: ") + "; ".join(photos) if photos else ""
+        old_photos = [ln for ln in text.split("\n") if ln.startswith("📷 Photo")]
+        if old_photos and old_photos != [photos_line]:   # re-rendered since: credit what it shows now
+            text = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📷 Photo"))
             it["text"] = text
             changed = True
-        if photos_line and "📷 Photos" not in text:
+        if photos_line and "📷 Photo" not in text:
             add.append(photos_line)
-        music = music_credit(label, it)
+        music = music_credit(label, it) if video else ""
         if music and "🎵 Music:" not in text:
             add.append("🎵 Music: " + music)
         if not add:

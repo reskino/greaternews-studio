@@ -3,7 +3,7 @@
 // public drawCard() (for the hero scene) and formatSizes. Beat/close slides are drawn here.
 //
 // One logo per video: the hero card is drawn WITHOUT its own marks (brandMarks: false) and a single
-// GN mark sits fixed at the top centre for the whole clip (drawBrandBug, painted by videoExport.ts),
+// GN mark sits fixed in the top right corner for the whole clip (drawBrandBug, painted by videoExport.ts),
 // clear of the notch and of the side crop tall phones apply to 9:16 video (~6% off each side).
 //
 // Story beats are built to be read: the beat's photo or news clip sharp in a rounded frame (a
@@ -11,8 +11,9 @@
 // and the caption left-aligned with names and numbers in the accent colour. The text is its own
 // layer so each line slides in after the scene appears.
 import type { CaptionLook, CardOptions, PhotoView } from './cardEngine';
-import { drawCard, formatSizes, STORY_SAFE_TOP } from './cardEngine';
+import { drawCard, formatSizes, logoRect, topAnchor } from './cardEngine';
 import { keyWordFlags } from './captionHighlight';
+import { cutFor } from './faceCrop';
 
 const FONT_STACK = "'Poppins', 'IBM Plex Sans', sans-serif";
 const BG = '#060606';
@@ -34,7 +35,7 @@ export type ScenePiece = Rect & { delayMs: number };
 /** The beat's photo / clip window: drawn every frame with a slow push-in. */
 // fade: the 'full' layout's edge-to-edge media, whose lower part melts into the dark slide.
 // effect / second / focus: a story picture shown again (see planBeats).
-export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean; shade?: number; effect?: ReuseEffect; second?: HTMLImageElement | null; focus?: number };
+export type MediaFrame = Rect & { r: number; photo: HTMLImageElement | null; clip: BeatClip | null; fade?: boolean; shade?: number; clear?: number; effect?: ReuseEffect; second?: HTMLImageElement | null; focus?: number };
 
 /** A slide nothing new fits shows the story's own pictures again with an effect (owner, Dec 25: "we can
  *  use effects with same images with different effects, splits"): 'split' puts two of them side by side,
@@ -90,7 +91,7 @@ export function openerView(opener: Opener, localMs: number, durationMs: number):
   const settle = 1 - Math.pow(1 - Math.min(1, Math.max(0, localMs) / 700), 3);
   const push = 0.06 * Math.min(1, Math.max(0, localMs) / Math.max(1, durationMs));
   // The closer crop trims less off the top, so a face high in the photo stays in the frame.
-  return { source: photo, width: photo.width, height: photo.height, zoom: 1 + 0.12 * (1 - settle) + push + (after ? 0.26 : 0), anchorY: after ? 0.2 : undefined };
+  return { source: photo, width: photo.width, height: photo.height, zoom: 1 + 0.12 * (1 - settle) + push + (after ? 0.26 : 0), anchorY: after ? (topAnchor(photo.width, photo.height) * 2) / 3 : undefined };
 }
 
 /** The story's own footage plays in the opener and goes on in its slide. When the clip is too short for
@@ -202,17 +203,6 @@ function mediaSize(source: HTMLImageElement | HTMLVideoElement) {
 
 // ---- the one logo -----------------------------------------------------------------------------
 
-// Top of the brand row: below the notch / app top bar on tall (9:16) frames.
-function badgeTop(width: number, height: number) {
-  return isTall(width, height) ? Math.round(height * STORY_SAFE_TOP) : Math.round(width * 0.055);
-}
-
-/** Where the video's single logo sits: top centre, below the notch, inside the side-crop margin. */
-export function bugRect(width: number, height: number): Rect {
-  const size = Math.round(width * (isTall(width, height) ? 0.1 : 0.085));
-  return { x: Math.round((width - size) / 2), y: badgeTop(width, height), w: size, h: size };
-}
-
 function drawLogoMark(ctx: Ctx, x: number, y: number, size: number, logo: HTMLImageElement | null, fill: string, lineWidth: number) {
   roundRect(ctx, x, y, size, size, Math.round(size * 0.22));
   ctx.fillStyle = fill;
@@ -237,7 +227,7 @@ function drawLogoMark(ctx: Ctx, x: number, y: number, size: number, logo: HTMLIm
 /** The single GreaterNews mark, fixed for the whole video (the closing card fades it out). */
 export function drawBrandBug(ctx: CanvasRenderingContext2D, width: number, height: number, logo: HTMLImageElement | null, alpha = 1) {
   if (alpha <= 0.01) return;
-  const r = bugRect(width, height);
+  const r = logoRect(width, height);
   ctx.save();
   ctx.globalAlpha *= alpha;
   ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
@@ -358,7 +348,7 @@ function parseBeat(raw: string): Beat {
 // end at 68%, leaving the caption hard under the heading and the bottom third empty (owner, Dec 24).
 function safeZone(width: number, height: number) {
   const tall = isTall(width, height);
-  const bug = bugRect(width, height);
+  const bug = logoRect(width, height);
   return {
     top: bug.y + bug.h + Math.round(tall ? height * 0.028 : width * 0.035),
     bottom: tall ? height - Math.round(height * 0.275) : height - Math.round(width * 0.07),
@@ -447,13 +437,13 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
   const gapRow = Math.round(tall ? height * 0.018 : width * 0.03);
   const gapFrame = Math.round(tall ? height * 0.026 : width * 0.04);
   const minFrameH = source ? Math.round(innerW * 0.5) : 0;
-  // A slide with no photo / footage is a text slide whatever the video's layout.
-  const layout = source ? options.beatLayout ?? 'framed' : 'framed';
   const mediaAspect = (() => {
     if (!source) return 0.5625;
     const size = mediaSize(source);
     return size.w > 0 && size.h > 0 ? size.h / size.w : 0.5625;
   })();
+  // A slide with no photo / footage is a text slide whatever the video's layout.
+  const layout = source ? options.beatLayout ?? 'framed' : 'framed';
   // 'full': the media covers the top of the slide edge to edge (at most 5:4 tall, so a landscape
   // photo keeps most of its width); the text sits over its faded lower part, above the subtitles.
   const fullH = layout === 'full'
@@ -487,13 +477,13 @@ function renderBeat(options: CardOptions, beat: Beat, index: number, count: numb
     rowY = Math.max(fullTextTop, zone.bottom - textBlock);
     // The media reaches down behind the label row, so its faded foot meets the text with no dark gap.
     const reach = Math.round(Math.min(height * (tall ? 0.62 : 0.66), Math.max(fullH, rowY + rowH + gapRow)));
-    frame = { x: 0, y: 0, w: width, h: reach, r: 0, photo, clip, fade: true, ...effect };
+    frame = { x: 0, y: 0, w: width, h: reach, r: 0, photo, clip, fade: true, clear: rowY / reach, ...effect };
   } else if (card) {
     rowX = zone.side + cardPad;
     rowY = zone.bottom - cardPad - textBlock;
     // The shade starts a little above the label row and is darkest behind the heading.
     const shade = Math.max(0.2, (rowY - zone.top - zoneH * 0.16) / zoneH);
-    frame = { x: zone.side, y: zone.top, w: innerW, h: zoneH, r: Math.round(width * 0.032), photo, clip, shade, ...effect };
+    frame = { x: zone.side, y: zone.top, w: innerW, h: zoneH, r: Math.round(width * 0.032), photo, clip, shade, clear: (rowY - zone.top) / zoneH, ...effect };
   } else if (source) {
     // 'stacked': text first, the framed photo / footage under it.
     const want = innerW * Math.max(0.5625, Math.min(1, mediaAspect)); // 16:9 … 1:1, never a tall sliver
@@ -805,13 +795,14 @@ function drawPhraseWords(c: Ctx, rect: Rect, words: string[], said: number, offs
 }
 
 /** Draw `source` to cover the box, `mul` times larger than a plain cover, placed by anchor (0 = left/top). */
-function drawCovered(ctx: CanvasRenderingContext2D, source: HTMLImageElement | HTMLVideoElement, x: number, y: number, w: number, h: number, mul: number, anchorX: number, anchorY: number) {
+function drawCovered(ctx: CanvasRenderingContext2D, source: HTMLImageElement | HTMLVideoElement, x: number, y: number, w: number, h: number, mul: number, anchorX: number, anchorY: number, clear = 1) {
   const { w: sw, h: sh } = mediaSize(source);
   if (!sw || !sh) return;
   const scale = Math.max(w / sw, h / sh) * mul;
   const dw = sw * scale;
   const dh = sh * scale;
-  ctx.drawImage(source, x + (w - dw) * anchorX, y + (h - dh) * anchorY, dw, dh);
+  const cut = cutFor(source, { w: sw, h: sh }, { w, h }, mul, { x: anchorX, y: anchorY }, clear);
+  ctx.drawImage(source, x + (w - dw) * cut.x, y + (h - dh) * cut.y, dw, dh);
 }
 
 const easeInOutSine = (t: number) => 0.5 - Math.cos(Math.PI * t) / 2;
@@ -828,7 +819,7 @@ export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame,
   roundRect(ctx as Ctx, x, frame.y, frame.w, frame.h, frame.r);
   ctx.clip();
   // Photos anchor toward the top (faces); footage stays centred.
-  const anchorY = frame.clip ? 0.5 : 0.3;
+  const anchorY = frame.clip ? 0.5 : topAnchor(sw, sh);
   if (frame.effect === 'split' && frame.second) {
     // Two of the story's pictures side by side, sliding in from opposite sides, then drifting.
     const gap = Math.max(4, Math.round(frame.w * 0.012));
@@ -840,23 +831,23 @@ export function drawMediaFrame(ctx: CanvasRenderingContext2D, frame: MediaFrame,
     ctx.beginPath();
     ctx.rect(x, frame.y, half, frame.h);
     ctx.clip();
-    drawCovered(ctx, source, x - (1 - enter) * half * 0.3, frame.y, half, frame.h, 1.04 + zoom * 1.2 * ease, 0.5, anchorY);
+    drawCovered(ctx, source, x - (1 - enter) * half * 0.3, frame.y, half, frame.h, 1.04 + zoom * 1.2 * ease, 0.5, anchorY, frame.clear);
     ctx.restore();
     ctx.save();
     ctx.beginPath();
     ctx.rect(x + half + gap, frame.y, half, frame.h);
     ctx.clip();
-    drawCovered(ctx, frame.second, x + half + gap + (1 - enter) * half * 0.3, frame.y, half, frame.h, 1.04 + zoom * 1.2 * (1 - ease), 0.5, 0.3);
+    drawCovered(ctx, frame.second, x + half + gap + (1 - enter) * half * 0.3, frame.y, half, frame.h, 1.04 + zoom * 1.2 * (1 - ease), 0.5, topAnchor(frame.second.width, frame.second.height), frame.clear);
     ctx.restore();
   } else if (frame.effect === 'detail') {
     // A tight crop of another part of the picture, pushing in.
-    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1.7 * (1 + zoom * 1.2 * ease), frame.focus ?? 0.5, frame.clip ? 0.5 : 0.35);
+    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1.7 * (1 + zoom * 1.2 * ease), frame.focus ?? 0.5, anchorY, frame.clear);
   } else if (frame.effect === 'pan') {
     // A slow pan across the picture, from one side to the other.
     const from = frame.focus ?? 0.25;
-    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1.4, from + (1 - 2 * from) * easeInOutSine(clamp01(p)), frame.clip ? 0.5 : 0.35);
+    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1.4, from + (1 - 2 * from) * easeInOutSine(clamp01(p)), anchorY, frame.clear);
   } else {
-    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1 + zoom * 1.6 * ease + punch, 0.5, anchorY);
+    drawCovered(ctx, source, x, frame.y, frame.w, frame.h, 1 + zoom * 1.6 * ease + punch, 0.5, anchorY, frame.clear);
   }
   if (frame.shade !== undefined) {
     // The news card's shade: clear at the top, darkest behind the label row and heading at its foot.

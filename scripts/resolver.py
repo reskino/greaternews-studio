@@ -21,7 +21,7 @@ import sys
 import time
 import wave
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import requests
 
@@ -29,6 +29,8 @@ from claude_client import MODEL, claude_json  # Claude first (Opus 5.5, official
 from claude_client import api_key as claude_api_key
 from claude_client import ClaudeUnavailable, claude_research
 from groq_client import GroqUnavailable, groq_json, groq_research  # the fallback provider
+from faces import find_faces
+from local_server import open_server
 from speakable import heard_coverage, speakable, word_starts  # numbers spelled out + spoken-words check
 from kokoro_tts import DEFAULT_VOICE as DEFAULT_KOKORO_VOICE, VOICE_RE as KOKORO_VOICE_RE, kokoro_wav  # offline backup voice
 
@@ -439,18 +441,49 @@ text graphic, an old painting or drawing for a current event, or something that 
 worse than none. Reply as JSON."""
 
 
-def stock_looks_right(images, query, line, story="", named=False):
+# The card's one main photo, when the outlet that reported the story has one too (owner, Dec 26: the outlets'
+# photos help "when we have none"). Tried on 22 real Ghana stories: ours showed the story in 6, and was a skyline,
+# an office, a logo or another country's office in the others.
+MAIN_LOOK_SYSTEM = """You choose the one main photo of a news card for GreaterNews, a Ghanaian news page. You get the
+headline, the line under it, the subject searched for, and a photo from a free library with the library's
+own title for it. The outlet that reported the story has a photo of it too, and that one is used whenever
+ours is only a stand-in. Say ok when ours shows what the headline is about: a clear photo of the person it
+names, quotes or is about (take who it is from the library's title, never from the face), the team, the
+event, the thing, or the very place where it happens. Refuse a stand-in: a view of a city, an office building
+or headquarters standing for an organisation or its decision, a logo, emblem, flag, map, chart or drawing,
+a place or person that the title says is another one (the same body's office in another country), or a
+photo too poor to recognise anything in. Reply as JSON."""
+# The same photo when no outlet's is waiting (Dec 26): what the editor sent back in December, after the whole video
+# was made, is refused before: a yawning lion on an Ebola story, rickshaws for e-bikes, a laughing face on a deadly blast.
+CARD_LOOK_SYSTEM = """You check the one main photo of a news card for GreaterNews, a Ghanaian news page, before it is
+used. It comes from a free library. You get the headline, the line under it, the subject searched for, and the
+photo with the library's own title for it. Take who or what it shows from the title, never from a face. Say ok
+when it suits the story: the person, team, event, thing or place it is about, or a building, town or scene that
+belongs to it (the ministry, the stadium, the capital). Refuse it when viewers would be misled or puzzled: one
+person alone who is not the one the headline is about (viewers take them for that person), an unknown member of
+the public up close, a place, team or office that the title says is another one, animals or scenery that have
+nothing to do with the story, an old photo, painting or drawing for a current event, a laughing face or a
+celebration on a story of death or disaster, a victim or a private individual in a crime story, or a picture too
+poor to recognise anything in. When unsure, say ok. Reply as JSON."""
+
+
+def stock_looks_right(images, query, line, story="", named=False, title=None, strict=True):
     """Look at a chosen stock picture before it goes on a slide (JPEG bytes: one photo, or two frames of
     a clip). The captions the judge reads don't say which country's banknotes a photo shows: a US-dollar
     photo was picked for a cedi bail (Dec 24). (ok, why); ok when no vision model answers (the editor
-    still looks at the finished video)."""
+    still looks at the finished video). `title` (the library's name for the picture) asks about a card's main
+    photo: strictly when an outlet's own photo is waiting."""
     import base64
-    content = [{"type": "text", "text": f"Story: {story or '(not given)'}\nSlide should show: {query}\n"
-                                        f"Narrator's line: {line or '(not given)'}"}]
+    ask = (f"Story: {story or '(not given)'}\nSlide should show: {query}\nNarrator's line: {line or '(not given)'}"
+           if title is None else
+           f"Headline: {story or '(not given)'}\nLine under it: {line or '(none)'}\nSubject searched for: {query}\n"
+           f"Library's title: {title}")
+    content = [{"type": "text", "text": ask}]
     for data in images:
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                     "data": base64.b64encode(data).decode()}})
-    system = NAMED_LOOK_SYSTEM if named else STOCK_LOOK_SYSTEM
+    main = MAIN_LOOK_SYSTEM if strict else CARD_LOOK_SYSTEM
+    system = main if title is not None else NAMED_LOOK_SYSTEM if named else STOCK_LOOK_SYSTEM
     try:
         data = claude_json(system, content, STOCK_LOOK_SCHEMA, max_tokens=300, effort="low", timeout=60)
     except ClaudeUnavailable:
@@ -480,25 +513,31 @@ def _look_sources(url, width=960):
         return [f"{base}/thumb/{path}/{name}/{width}px-{name}.png"]
     return [f"{base}/thumb/{path}/{name}/{width}px-{name}", plain]
 
-def look_named(url, query, line, story=""):
+def look_named(url, query, line, story="", title=None, strict=True):
     """Look at a named subject's photo (or a clip's poster frame) from Commons / Wikipedia / Openverse
     before it goes on a slide: the right subject can still be the wrong picture for the line (a Kyiv
-    destruction clip on a slide about a holiday truce, Dec 24 test). Cached per picture and slide."""
+    destruction clip on a slide about a holiday truce, Dec 24 test). Cached per picture and slide.
+    `title` (what the library calls it): asked about as a card's main photo; `strict` when it would take the
+    place of the outlet's own, where only a real yes counts."""
     from PIL import Image
+    main = title is not None
+    strict = strict and main
     index_path = os.path.join(STOCK_DIR, "index.json")
     try:
         index = json.load(open(index_path, encoding="utf-8"))
     except (OSError, ValueError):
         index = {}
-    key = hashlib_name(f"{url}|{line.strip()}")
+    key = hashlib_name(f"{'main' if strict else 'card'}|{url}|{story.strip()}|{line.strip()}" if main else f"{url}|{line.strip()}")
     known = (index.get("_looks") or {}).get(key)
     if known is not None:
         return bool(known)
     contact = (load_secrets_dict().get("wikimedia") or {}).get("contact") or ""
     img = None
     for src in _look_sources(url):
+        # Wikimedia asks for a contact. The owner's address is for them only: Openverse photos come from Flickr too.
+        wiki = (urllib.parse.urlparse(src).hostname or "").endswith(".wikimedia.org")
         try:
-            r = requests.get(src, timeout=40, headers={"User-Agent": f"GreaterNewsBot/1.0 ({contact})"})
+            r = requests.get(src, timeout=40, headers={"User-Agent": f"GreaterNewsBot/1.0 ({contact})" if wiki else "GreaterNewsBot/1.0"})
             r.raise_for_status()
             img = Image.open(io.BytesIO(r.content))
             img.load()
@@ -506,16 +545,21 @@ def look_named(url, query, line, story=""):
         except Exception as e:
             print(f"look: could not load {src[:90]} ({str(e)[:60]})", file=sys.stderr)
     if img is None:
-        print(f"look: {url[:80]} accepted unchecked", file=sys.stderr)
-        return True
-    ok, why = stock_looks_right([_jpeg(img)], query, line, story, named=True)
-    if why != "not checked":
-        try:
-            index = json.load(open(index_path, encoding="utf-8"))
-        except (OSError, ValueError):
-            index = {}
-        index.setdefault("_looks", {})[key] = ok
-        json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
+        print(f"look: {url[:80]} {'not used' if strict else 'accepted'} unchecked", file=sys.stderr)
+        return not strict
+    if main and "upload.wikimedia.org" in url:
+        # Wikipedia names the article; the file's own name says more ("WAEC Headquarter, Abuja" for WAEC Ghana).
+        name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+        title = f"{title} (file name: {re.sub(r'[.][A-Za-z]{3,4}$', '', name).replace('_', ' ')})"
+    ok, why = stock_looks_right([_jpeg(img)], query, line, story, named=True, title=title, strict=strict)
+    if why == "not checked":
+        return not strict
+    try:
+        index = json.load(open(index_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    index.setdefault("_looks", {})[key] = ok
+    json.dump(index, open(index_path, "w", encoding="utf-8"), indent=1)
     return ok
 
 def _jpeg(img, width=768):
@@ -994,13 +1038,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/draft":
+        if parsed.path not in ("/draft", "/faces"):
             self._send(404, {"error": "not found"})
             return
         if not self._origin_allowed():
             self._send(403, {"error": "origin not allowed"})
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
+        if parsed.path == "/faces":   # where the faces are in this picture, so the page doesn't cut through one
+            try:
+                self._send(200, {"faces": find_faces(self.rfile.read(min(length, 5_000_000)))})
+            except Exception as error:
+                print(f"  faces failed: {str(error)[:120]}", flush=True)
+                self._send(200, {"faces": []})
+            return
         brief = self.rfile.read(min(length, 60000)).decode("utf-8", "replace").strip()
         if not brief:
             self._send(400, {"error": "missing brief"})
@@ -1124,12 +1175,14 @@ class Handler(BaseHTTPRequestHandler):
             if not url.startswith("http"):
                 self._send(400, {"error": "missing url"})
                 return
+            title = params["title"][0][:200] if params.get("title") else None   # a card's main photo
+            strict = bool(params.get("strict"))   # an outlet's own photo is waiting
             try:
                 ok = look_named(url, (params.get("q", [""])[0])[:120], (params.get("line", [""])[0])[:400],
-                                (params.get("story", [""])[0])[:200])
+                                (params.get("story", [""])[0])[:200], title=title, strict=strict)
             except Exception as error:
                 print(f"  look failed: {str(error)[:80]}", flush=True)
-                ok = True
+                ok = not strict
             self._send(200, {"ok": ok})
             return
 
@@ -1233,10 +1286,7 @@ def main():
     status = (f"Claude {MODEL} first, Groq as fallback" if key
               else "NO Claude key — add anthropic.api_key to secrets.json (Groq / heuristics only)")
     print(f"GreaterNews resolver on http://localhost:{PORT}/resolve  ({status})")
-    # Windows lets a second copy bind the same port (SO_REUSEADDR) and then requests land on the
-    # OLD copy's code — refuse to start twice instead (2026-11-26: a stale resolver served old TTS).
-    ThreadingHTTPServer.allow_reuse_address = False
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    open_server(PORT, Handler).serve_forever()
 
 
 if __name__ == "__main__":

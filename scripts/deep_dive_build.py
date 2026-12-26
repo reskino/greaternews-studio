@@ -7,8 +7,8 @@ Approved spec (chapters: narration + a visual) -> vertical explainer:
 - "clip" chapters use REAL news footage when a free-to-reuse copy exists (Wikimedia Commons:
   public-domain DVIDS/VOA/White House video, CC-licensed clips) or a file you supply; otherwise a still.
   Footage credits go into <slug>_credits.json for the post text (none on screen since Dec 21).
-- Brand header on top: GREATERNEWS wordmark + the real GN logo in a rounded badge (like the cards),
-  placed below the phone notch / Reels top bar (SAFE_TOP).
+- One logo on the chapters: the GN badge in the top right corner, where the cards and the short videos have it,
+  below the phone notch / Reels top bar (SAFE_TOP).
 - No on-screen sources card (sources go in the post text).
 Composited + concatenated with ffmpeg. Keys from secrets.json (elevenlabs, pexels, serper).
 Output: content/deep-dive/<slug>_9x16.mp4  (human review before publishing).
@@ -60,6 +60,7 @@ W, H = 1080, 1920
 # Reels safe zone (Meta guidance): the top ~14% sits under the notch/status bar + app top bar, and
 # the bottom ~30% under the page name, post caption and buttons. Keep brand marks and captions out.
 SAFE_TOP = 0.145
+LOGO_SIZE, LOGO_TOP = round(W * 0.1), round(H * SAFE_TOP)   # the one logo: top right corner (brand_header)
 CAPTION_MARGIN = 600   # caption baseline, px up from the bottom edge (was 520)
 CAPTION_EM = 78        # letter size of the highlight captions, px
 CAPTION_GAP = 0.36     # space between their words, in letter sizes: the font's own space ran capitals together
@@ -664,43 +665,27 @@ def duration(path):
 
 
 def brand_header(path):
-    """Transparent overlay: a single centered lockup — GN badge beside the GREATERNEWS wordmark, on a soft
-    dark fade at the top of the frame (the white letters vanished on bright pictures)."""
+    """Transparent overlay for the chapters: the GN badge in the top right corner, in the place and look it has on
+    the opening card and in the short videos (src/cardEngine.ts logoRect; owner, Dec 26). It used to stand in the
+    middle with the name beside it, on a dark fade; the opening and closing cards carry the name."""
+    # Below the phone's notch and Facebook's top bar, and inside the ~6% that taller phones cut off each side.
+    s, x, y = LOGO_SIZE, round(W * 0.915) - LOGO_SIZE, LOGO_TOP
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    full, end = int(H * 0.17), int(H * 0.29)
-    for y in range(end):
-        t = max(0.0, (y - full) / (end - full))
-        d.line([(0, y), (W, y)], fill=(0, 0, 0, round(105 * (1 - t * t * (3 - 2 * t)))))
+    ImageDraw.Draw(img).rounded_rectangle([x, y, x + s, y + s], radius=round(s * 0.22), fill=(0, 0, 0, 90))
+    img = img.filter(ImageFilter.GaussianBlur(11))   # a soft shadow, for bright pictures
 
-    text = "G R E A T E R N E W S"
-    fs = int(W * 0.033)
-    wm = font(fs)
-    tb = d.textbbox((0, 0), text, font=wm)
-    tw = tb[2] - tb[0]
-    s = int(fs * 2.0)                         # badge sized to sit inline with the wordmark
-    # Badge top on the 14.5% line: higher up, the phone's notch / status bar and Facebook's Reels
-    # top bar cover it (it was at 6% and sat under the camera cut-out on some phones).
-    cy = int(H * SAFE_TOP) + s // 2           # lockup centre-line
-    gap = int(W * 0.020)
-    x0 = (W - (s + gap + tw)) // 2            # left edge of the whole lockup -> centred
-
-    bx, by = x0, cy - s // 2                   # badge
-    d.rounded_rectangle([bx + 3, by + 3, bx + s + 3, by + s + 3],
-                        radius=int(s * 0.24), outline=(0, 0, 0, 90), width=5)   # shadow
-    d.rounded_rectangle([bx, by, bx + s, by + s],
-                        radius=int(s * 0.24), outline=(255, 255, 255, 235), width=5)
+    big = 4 * s   # drawn four times as large and shrunk, for smooth edges
+    badge = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    d = ImageDraw.Draw(badge)
+    d.rounded_rectangle([0, 0, big - 1, big - 1], radius=round(big * 0.22), fill=(0, 0, 0, 107),
+                        outline=(255, 255, 255, 235), width=16)
     try:
         logo = Image.open(LOGO).convert("RGBA")
-        pad = int(s * 0.16)
-        logo.thumbnail((s - 2 * pad, s - 2 * pad))
-        img.alpha_composite(logo, (bx + (s - logo.width) // 2, by + (s - logo.height) // 2))
+        logo.thumbnail((round(big * 0.68), round(big * 0.68)), Image.LANCZOS)
+        badge.alpha_composite(logo, ((big - logo.width) // 2, (big - logo.height) // 2))
     except Exception:
-        d.text((bx + s / 2, by + s / 2), "GN", font=font(int(s * 0.42)), fill=(243, 196, 87), anchor="mm")
-
-    wx = bx + s + gap                          # wordmark, left-middle anchored beside the badge
-    d.text((wx + 2, cy + 2), text, font=wm, fill=(0, 0, 0, 110), anchor="lm")   # shadow
-    d.text((wx, cy), text, font=wm, fill=(255, 255, 255, 230), anchor="lm")
+        d.text((big / 2, big / 2), "GN", font=font(round(big * 0.42)), fill=(243, 196, 87), anchor="mm")
+    img.alpha_composite(badge.resize((s, s), Image.LANCZOS), (x, y))
     img.save(path)
 
 
@@ -1296,7 +1281,7 @@ def _probe_size(path):
     return w, h
 
 
-CLIP_CENTER = 0.41   # where a landscape clip's picture sits: clear of the header above and the captions below
+CLIP_CENTER = 0.42   # where a landscape clip's picture sits: just under the logo, clear of the captions below
 
 
 def clip_layout(path):
@@ -1311,6 +1296,9 @@ def clip_layout(path):
     fa = min(a, 4 / 3) if a >= 1 else a
     fh = int(round(W / fa / 2)) * 2
     fy = int(H * CLIP_CENTER - fh / 2)
+    over, under = LOGO_TOP - 24, LOGO_TOP + LOGO_SIZE + 14
+    if over < fy < under:   # the logo stands above the picture or on it, never across its edge
+        fy = under if 2 * fy > over + under else over
     fc = (f"[0:v]fps=30,split=2[cb][cf];"
           f"[cb]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=10:2,"
           f"scale={W}:{H},eq=brightness=-0.22:saturation=0.8[cbg];"
@@ -1320,7 +1308,7 @@ def clip_layout(path):
 
 
 def overlay_with_label(brand_png, label, y, out):
-    """The brand header plus a small credit tag ('VIDEO: VOA · 2026 · Public domain')."""
+    """The logo plus a small credit tag ('VIDEO: VOA · 2026 · Public domain')."""
     img = Image.open(brand_png).convert("RGBA")
     if label:
         d = ImageDraw.Draw(img)

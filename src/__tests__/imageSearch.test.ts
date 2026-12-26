@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanAuthor, dedupeResults, usableLicense, extractEntities, searchWikipediaImages, titleMatchesQuery } from '../imageSearch';
+import { authorName, cleanAuthor, dedupeResults, isGraphic, photoKey, plainSubject, usableLicense, extractEntities, searchWikipediaImages, titleMatchesQuery } from '../imageSearch';
 import type { ImageResult } from '../imageSearch';
 
 // The real 2026-11-25 API responses for "Pete Edochie", trimmed. Pages are keyed by id, so
@@ -136,6 +136,55 @@ describe('cleanAuthor', () => {
     expect(cleanAuthor('https://kremlin.ru/events/president/news/123')).toBe('kremlin.ru');
     expect(cleanAuthor('J.R. Smith')).toBe('J.R. Smith');
     expect(cleanAuthor('A very long photographer credit line here')).toBe('A very long photographe…');
+  });
+
+  it('gives the whole name for the post text, without the brackets around it', () => {
+    expect(authorName('Guido Sohne from Accra, Ghana')).toBe('Guido Sohne from Accra, Ghana');
+    expect(authorName('[Olya Usovaツ]')).toBe('Olya Usovaツ');
+    expect(authorName('JCRules (derivative)')).toBe('JCRules (derivative)');
+    const long = authorName('U.S. Department of Defense photo by Master Sergeant Someone With A Long Name, Office of the Secretary');
+    expect(long).toBe('U.S. Department of Defense photo by Master Sergeant Someone With A…');
+  });
+});
+
+describe('photoKey', () => {
+  it('sees one picture behind a proxy, a visit counter or a stored key', () => {
+    const key = 'upload.wikimedia.org/wikipedia/commons/c/c6/cedi_house_ghana.jpg';
+    const file = 'https://upload.wikimedia.org/wikipedia/commons/c/c6/Cedi_house_Ghana.jpg';
+    expect(photoKey(file)).toBe(key);
+    expect(photoKey(`${file}?utm_source=commons.wikimedia.org&utm_campaign=imageinfo`)).toBe(key);
+    expect(photoKey(`https://proxy.example/?url=${encodeURIComponent(`${file}?utm_source=x`)}`)).toBe(key);
+    expect(photoKey(key)).toBe(key);
+    expect(photoKey('https://example.com/image.php?id=3')).toBe('example.com/image.php?id=3');
+  });
+});
+
+describe('plainSubject', () => {
+  it('leaves the name', () => {
+    expect(plainSubject('Adama Barrow (current Gambian president) portrait')).toBe('Adama Barrow');
+    expect(plainSubject('United Nations Security Council chamber, New York')).toBe('United Nations Security Council chamber');
+    expect(plainSubject('Mamelodi Sundowns F.C. football team, South Africa')).toBe('Mamelodi Sundowns F.C.');
+    expect(plainSubject('Alban Bagbin')).toBe('Alban Bagbin');
+    expect(plainSubject('Skyline')).toBe('');
+  });
+});
+
+describe('isGraphic', () => {
+  const file = (name: string) => `https://upload.wikimedia.org/wikipedia/commons/a/a1/${name}?utm_source=commons.wikimedia.org`;
+
+  it('knows the logos, flags and maps that stood in for a photo on December cards', () => {
+    for (const name of ['Coat_of_arms_of_The_Gambia.svg', 'Flag_of_Haiti.svg', 'Southern_Sudan_Civil_War.svg', 'UoG_CoA_2017.svg',
+      'Electoral_Commission_of_Ghana_logo.jpg', 'GES_%28Ghana_Education_Service%29_logo.jpg', 'Flag_of_Ghana.png', 'Gaza_Strip_map2.png']) {
+      expect(isGraphic(file(name)), name).toBe(true);
+    }
+  });
+
+  it('leaves real photos alone', () => {
+    for (const name of ['Mohammed_Kudus_of_West_Ham_United.jpeg', 'Supreme_Court_of_Ghana.jpg', 'Flag_of_Ghana_at_Independence_Square.jpg',
+      'Maputo_skyline.jpg', '100%_cotton.jpg']) {
+      expect(isGraphic(file(name)), name).toBe(false);
+    }
+    expect(isGraphic('https://live.staticflickr.com/65535/123_abc_b.jpg')).toBe(false);
   });
 });
 

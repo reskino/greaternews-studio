@@ -105,7 +105,7 @@ For every selected story, produce ALL of the following, clearly separated:
 - **Subline:** one sentence of context
 - **Source strip:** "(Source: X)" + date
 - **Design spec (house style):** portrait 4:5 card, black background, subject photo blending into black, centered "GREATERNEWS" strip with side rules, bold centered headline in white with the highlight phrase in gold, GN logo badge top-right. The Card Studio in GreaterNews Studio produces this automatically — only use photos we have the rights to, and never an AI-generated image presented as a real photo.
-- **Photo sourcing:** official handout photos, our own photos, or CC-licensed images from Wikimedia Commons / Openverse (attribution required — the Card Studio photo search fills in the credit line automatically; always confirm the license on the source page before publishing).
+- **Photo sourcing:** official handout photos, our own photos, or CC-licensed images from Wikimedia Commons / Openverse (attribution required — the Card Studio photo search fills in the credit line automatically; always confirm the license on the source page before publishing). When none of these really shows the story, a Ghanaian outlet's own article photo, with the outlet named under the post's sources (owner, Dec 2026). Never AFP, Reuters, Getty or AP photos.
 - **Card templates (all in 4:5, 1:1, and 9:16):**
   - **Headline** — the main story card (photo + bold headline)
   - **Quote** — a short attributed quote, for statements worth spotlighting
